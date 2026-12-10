@@ -1,5 +1,39 @@
 # Architecture decisions
 
+## ADR-231: Separate forwarding time and detached uninstall observation phases
+
+Control wall time only in forwarding regression tests, at the real broker's
+time boundary. Verify pending capacity before advancing time, then separately
+verify expiry releases capacity and invalidates old claims. Exercise cancellation,
+rate-window rollover and purge with the existing encrypted SQLite broker. Do not
+change runtime TTLs or hide slow hosts with sleeps.
+
+Detached Windows uninstall has a distinct helper-entry marker before process
+wait/removal, and publishes a receipt before its terminal marker. Qualification
+therefore bounds launch/start separately (35 seconds, reusing the old combined
+success observation cap) and retains the prior execution observation windows
+after entry (35 seconds for success; five for the one-attempt locked failure).
+The Python launch is bounded inside the start phase. These caps are test
+observation budgets; the product's 300 retries and 100 ms interval are unchanged.
+Check elapsed time before accepting evidence, including after filesystem probes:
+eventual publication after either deadline is a failure of that phase.
+
+Keep empty lifecycle markers and add an observer snapshot of numeric elapsed
+times, budgets, phase outcome and file-presence booleans. Add only numeric
+stopwatch durations for caller wait, removal and helper execution before receipt
+publication to the helper receipt. Never include target paths, process details,
+exception text, credentials or personal context. Existing artifact patterns
+capture retained snapshots; successful native tests remove their own snapshots.
+The original hosted artifact lacks phase timing and cannot establish why its
+deadline was missed. This decision supplies phase separation and instrumentation
+for a fresh hosted observation, not a proved causal scheduler repair.
+
+Use the prepared filelock 4.3.0 lock and `>=4.3.0,<5` floor, preserving every
+other dependency package record. Actual pinned frozen-lock audit gates remain
+mandatory; neither candidate metadata nor version guards establish security
+acceptance. Preserve the accepted historical rollback implementation and all
+existing native, independent-review, hosted and release boundaries.
+
 ## ADR-230: Verify historical recovery vaults on disposable SQLite copies
 
 The full recovery verifier is a forward preparation operation: it migrates the

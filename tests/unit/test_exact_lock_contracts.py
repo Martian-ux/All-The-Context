@@ -11,6 +11,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from packaging.requirements import Requirement
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -22,6 +23,28 @@ def _load_script(name: str) -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_filelock_floor_and_lock_exclude_captured_vulnerable_versions() -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    requirements = [Requirement(value) for value in project["project"]["dependencies"]]
+    requirement = next(item for item in requirements if item.name == "filelock")
+    assert "4.3.0" in requirement.specifier
+    for excluded in ("4.2.1", "4.2.12", "5.0.0"):
+        assert excluded not in requirement.specifier
+    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    packages = {package["name"]: package for package in lock["package"]}
+    assert packages["filelock"]["version"] == "4.3.0"
+    metadata_requirement = next(
+        item
+        for item in packages["all-the-context"]["metadata"]["requires-dist"]
+        if item["name"] == "filelock"
+    )
+    assert Requirement("filelock" + metadata_requirement["specifier"]).specifier == (
+        requirement.specifier
+    )
+    # Version/floor consistency is a regression guard, not an advisory audit.
+    # Native and hosted gates still audit the actual frozen requirements.
 
 
 def test_uv_lock_contains_hashed_build_environment() -> None:

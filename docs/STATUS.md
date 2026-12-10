@@ -1,5 +1,38 @@
 # Project status
 
+## 2026-12-10 — PR137 dependency and CI timing contracts
+
+The filelock runtime floor is `>=4.3.0,<5` and the lock selects 4.3.0, the
+minimum candidate covering the captured advisory set. Only its package record
+and the project's matching requirement change; every other dependency record
+is preserved. Floor/lock regression checks do not constitute security acceptance:
+fresh pinned frozen-lock audits remain native and hosted requirements.
+
+Forwarding capacity, cancellation, expiry and rate-window regressions now
+control wall time at the actual broker boundary. Two pending requests must
+reject a third before expiry; advancing past the short TTL must free capacity
+for queued and claimed requests. Product TTL, encryption, privacy and cleanup
+remain unchanged.
+
+Windows uninstall qualification separates bounded launch/start observation
+from execution observation. Start, including the short-lived Python caller,
+has a 35-second cap; observing helper entry starts the existing 35-second
+success or five-second one-attempt failure window. The helper still uses
+300 removal attempts at 100 ms intervals and must publish its receipt and
+terminal marker. Complete target removal, real locked-target failure, detached
+launch and successful-test artifact cleanup retain their existing assertions.
+Late or missing evidence fails even if both files eventually appear.
+
+Content-free observer snapshots and numeric helper durations distinguish start
+observation, caller wait, removal and pre-receipt execution. Failed observations
+retain these alongside the existing lifecycle artifacts. These are bounded
+observation contracts and instrumentation for the next hosted qualification,
+not proof of a scheduler or filesystem fix. The old hosted artifact establishes
+eventual success only; its missed-deadline cause remains unknown. Native Windows
+execution, independent review, full checks, audit, wheel and fresh exact-source
+hosted qualification remain separate gates. The accepted recovery implementation
+and its predecessor-schema/WAL/post-backup-edit regressions are unchanged.
+
 ## 2026-12-10 — recovery preserves the prior schema and durable state
 
 Version-matched recovery keeps the cutover preserve and explicit rollback at
