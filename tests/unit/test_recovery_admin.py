@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
+import os
 import sqlite3
 import subprocess
 import sys
@@ -55,8 +55,7 @@ def _seed_schema19_vault(
 
     store = CoreStore(data_dir / "core.sqlite3")
     migrations = (
-        Path(__file__).parents[2]
-        / "packages/allthecontext/src/allthecontext/migrations/core"
+        Path(__file__).parents[2] / "packages/allthecontext/src/allthecontext/migrations/core"
     )
     with closing(sqlite3.connect(store.database_path)) as connection:
         connection.execute(
@@ -142,6 +141,9 @@ def _assert_schema19_reader(database: Path) -> None:
         assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
         assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 19
+        assert connection.execute(
+            "SELECT version FROM schema_migrations ORDER BY version"
+        ).fetchall() == [(version,) for version in range(1, 20)]
         assert connection.execute("SELECT schema_version FROM vaults").fetchone()[0] == 19
         primary_key = [
             row[1] for row in connection.execute("PRAGMA table_info(purge_tombstones)") if row[5]
@@ -169,6 +171,327 @@ def _export_snapshot(store: CoreStore, root: Path, passphrase: str) -> Path:
     exported = root / "backup.atcexp"
     export_active_vault(exported, data_dir=export_dir, passphrase=passphrase)
     return exported
+
+
+def _edit_historical_vault(store: CoreStore, record_id: str, *, wal_backed: bool = False) -> None:
+    content = "Fiction preference edited after export."
+    if not wal_backed:
+        store.correct_record(record_id, content=content, reason="Fiction post-export edit.")
+        return
+    # A stopped writer with a committed, uncheckpointed WAL is a legitimate
+    # rollback input. Keep no live connection that would block Windows replace.
+    # The native gate owns this subprocess journey along with the crash tests.
+    main_before = store.database_path.read_bytes()
+    script = f"""
+import os
+import sqlite3
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(Path(__file__).parents[2] / "packages/allthecontext/src")!r})
+from allthecontext.storage import CoreStore
+database = Path({str(store.database_path)!r})
+keeper = sqlite3.connect(database)
+keeper.execute("PRAGMA journal_mode=WAL")
+keeper.execute("PRAGMA wal_autocheckpoint=0")
+keeper.execute("SELECT COUNT(*) FROM context_records").fetchone()
+CoreStore(database).correct_record(
+    {record_id!r}, content={content!r}, reason="Fiction post-export edit."
+)
+os._exit(0)
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script], check=False, capture_output=True, text=True, timeout=60
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert store.database_path.with_name("core.sqlite3-wal").stat().st_size > 32
+    assert store.database_path.read_bytes() == main_before
+
+
+def _assert_historical_state(
+    database: Path, *, record_id: str, source_id: str, fingerprint: str
+) -> None:
+    _assert_schema19_reader(database)
+    assert _complete_vault_fingerprint(database) == fingerprint
+    # A fresh old-schema reader can consume the data without current migrations.
+    with closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)) as connection:
+        assert connection.execute(
+            "SELECT content FROM context_records WHERE id=?", (record_id,)
+        ).fetchone() == ("Fiction preference edited after export.",)
+        assert connection.execute(
+            "SELECT b.content FROM source_blobs b JOIN source_records s "
+            "ON s.content_hash=b.content_hash WHERE s.id=?",
+            (source_id,),
+        ).fetchone() == (b"Fiction original source bytes.\r\n\x00",)
+        assert connection.execute(
+            "SELECT generation,cursor FROM capture_checkpoints WHERE source_id='fiction-capture'"
+        ).fetchone() == (3, "fiction-cursor")
+
+
+@pytest.mark.parametrize("wal_backed", [False, True])
+def test_historical_cutover_and_rollback_preserve_schema_and_latest_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wal_backed: bool
+) -> None:
+    active = tmp_path / "active"
+    store, linked_id, source_id, editable_id = _seed_schema19_vault(active, monkeypatch)
+    passphrase = "fiction-historical-export-passphrase"
+    exported = _export_snapshot(store, tmp_path, passphrase)
+    _edit_historical_vault(store, editable_id, wal_backed=wal_backed)
+    prior = _complete_vault_fingerprint(store.database_path)
+    isolated = tmp_path / "isolated"
+    rollback = tmp_path / "rollback"
+
+    restored = restore_isolated(
+        exported,
+        data_dir=active,
+        destination=isolated,
+        passphrase=passphrase,
+        cutover=True,
+        rollback_path=rollback,
+    )
+    assert restored["cutover_result"]["status"] == "cutover_complete"
+    assert restored["integrity_report"]["fts"]["rebuilt"] is True
+    with closing(sqlite3.connect(store.database_path)) as connection:
+        assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (20,)
+        assert connection.execute("SELECT schema_version FROM vaults").fetchone() == (20,)
+    forward = CoreStore(store.database_path)
+    assert forward.get_record(editable_id).content == "Fiction preference before export."
+    assert forward.get_record(linked_id).source_id == source_id
+    assert forward.get_source_content(source_id) == b"Fiction original source bytes.\r\n\x00"
+    _assert_historical_state(
+        rollback / "core.sqlite3", record_id=editable_id, source_id=source_id, fingerprint=prior
+    )
+
+    result = rollback_active_vault(rollback, data_dir=active)
+    assert result["status"] == "rollback_complete"
+    assert result["integrity"]["verified_on_copy"] is True
+    assert result["integrity"]["input_modified"] is False
+    assert result["integrity"]["fts"]["rebuilt_on_copy"] is True
+    assert result["integrity"]["integrity_groups"] == "rebuilt_on_copy"
+    _assert_historical_state(
+        store.database_path, record_id=editable_id, source_id=source_id, fingerprint=prior
+    )
+    _assert_historical_state(
+        rollback / "core.sqlite3", record_id=editable_id, source_id=source_id, fingerprint=prior
+    )
+
+
+def test_historical_rollback_reads_committed_wal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rollback = tmp_path / "rollback"
+    store, _linked_id, source_id, editable_id = _seed_schema19_vault(rollback, monkeypatch)
+    _edit_historical_vault(store, editable_id, wal_backed=True)
+    prior = _complete_vault_fingerprint(store.database_path)
+    active = tmp_path / "active"
+    _seed_vault(active)
+
+    rollback_active_vault(rollback, data_dir=active)
+
+    for database in (store.database_path, active / "core.sqlite3"):
+        _assert_historical_state(
+            database, record_id=editable_id, source_id=source_id, fingerprint=prior
+        )
+
+
+@pytest.mark.parametrize("boundary", ["after_stage", "after_preserve", "after_replace"])
+def test_historical_cutover_soft_failure_keeps_exact_prior(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    active = tmp_path / "active"
+    store, _linked_id, source_id, editable_id = _seed_schema19_vault(active, monkeypatch)
+    passphrase = "fiction-historical-failure-passphrase"
+    exported = _export_snapshot(store, tmp_path, passphrase)
+    _edit_historical_vault(store, editable_id)
+    prior = _complete_vault_fingerprint(store.database_path)
+    rollback = tmp_path / "rollback"
+
+    with pytest.raises(RecoveryError, match="prior active vault was restored"):
+        restore_isolated(
+            exported,
+            data_dir=active,
+            destination=tmp_path / "isolated",
+            passphrase=passphrase,
+            cutover=True,
+            rollback_path=rollback,
+            inject_cutover_failure=boundary,
+        )
+
+    _assert_historical_state(
+        store.database_path, record_id=editable_id, source_id=source_id, fingerprint=prior
+    )
+    if boundary != "after_stage":
+        _assert_historical_state(
+            rollback / "core.sqlite3", record_id=editable_id, source_id=source_id, fingerprint=prior
+        )
+
+
+@pytest.mark.parametrize("boundary", ["after_stage", "after_preserve", "after_replace"])
+def test_historical_rollback_soft_failure_keeps_displaced_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    # Both inputs are historical so even emergency compensation must avoid the
+    # forward verifier. Different identities make an accidental replacement visible.
+    active = tmp_path / "active"
+    store, _linked_id, source_id, editable_id = _seed_schema19_vault(active, monkeypatch)
+    _edit_historical_vault(store, editable_id)
+    prior = _complete_vault_fingerprint(store.database_path)
+    rollback = tmp_path / "rollback"
+    other, _other_linked, _other_source, other_editable = _seed_schema19_vault(
+        rollback, monkeypatch
+    )
+    _edit_historical_vault(other, other_editable)
+    rollback_before = _complete_vault_fingerprint(other.database_path)
+
+    with pytest.raises(RecoveryError, match="prior active vault was restored"):
+        rollback_active_vault(rollback, data_dir=active, inject_failure=boundary)
+
+    _assert_historical_state(
+        store.database_path, record_id=editable_id, source_id=source_id, fingerprint=prior
+    )
+    assert _complete_vault_fingerprint(other.database_path) == rollback_before
+    if boundary != "after_stage":
+        failed = active.with_name("active-recovery") / f"failed-cutover-{os.getpid()}"
+        _assert_historical_state(
+            failed / "core.sqlite3", record_id=editable_id, source_id=source_id, fingerprint=prior
+        )
+
+
+@pytest.mark.parametrize("invalid", ["corrupt", "foreign_key", "source_blob"])
+def test_historical_rollback_refuses_invalid_input_without_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: str
+) -> None:
+    active = tmp_path / "active"
+    _seed_vault(active)
+    active_before = _complete_vault_fingerprint(active / "core.sqlite3")
+    rollback = tmp_path / "rollback"
+    store, linked_id, _source_id, _editable_id = _seed_schema19_vault(rollback, monkeypatch)
+    if invalid == "corrupt":
+        store.database_path.write_bytes(b"Fiction invalid SQLite input")
+    else:
+        with closing(sqlite3.connect(store.database_path)) as connection:
+            if invalid == "foreign_key":
+                connection.execute(
+                    "UPDATE context_records SET source_id='fiction-missing-source' WHERE id=?",
+                    (linked_id,),
+                )
+            else:
+                connection.execute("UPDATE source_blobs SET content=x'00'")
+            connection.commit()
+    input_before = store.database_path.read_bytes()
+
+    with pytest.raises(RecoveryError, match="Rollback vault failed integrity verification"):
+        rollback_active_vault(rollback, data_dir=active)
+
+    assert store.database_path.read_bytes() == input_before
+    assert _complete_vault_fingerprint(active / "core.sqlite3") == active_before
+    assert not (active / "core.sqlite3.atc-incoming").exists()
+
+
+def test_historical_cutover_refuses_invalid_preserve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    active = tmp_path / "active"
+    store, _linked_id, _source_id, _editable_id = _seed_schema19_vault(active, monkeypatch)
+    with closing(sqlite3.connect(store.database_path)) as connection:
+        connection.execute("UPDATE source_blobs SET content=x'00'")
+        connection.commit()
+    before = _complete_vault_fingerprint(store.database_path)
+    isolated = tmp_path / "isolated"
+    _seed_vault(isolated)
+    rollback = tmp_path / "rollback"
+
+    with pytest.raises(RecoveryError, match=r"Rollback preserve.*failed integrity verification"):
+        cutover_active_vault(isolated, data_dir=active, rollback_path=rollback)
+
+    _assert_schema19_reader(store.database_path)
+    assert _complete_vault_fingerprint(store.database_path) == before
+    assert _complete_vault_fingerprint(rollback / "core.sqlite3") == before
+    assert not (active / "core.sqlite3.atc-incoming").exists()
+
+
+@pytest.mark.parametrize("wal_backed", [False, True])
+def test_historical_doctor_verifies_only_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wal_backed: bool
+) -> None:
+    active = tmp_path / "active"
+    store, _linked_id, _source_id, editable_id = _seed_schema19_vault(active, monkeypatch)
+    # Derived state can be repaired on the verification copy, never on the input.
+    with closing(sqlite3.connect(store.database_path)) as connection:
+        connection.execute("DELETE FROM context_fts")
+        connection.commit()
+    _edit_historical_vault(store, editable_id, wal_backed=wal_backed)
+    prior = _complete_vault_fingerprint(store.database_path)
+    durable_paths = [store.database_path]
+    if wal_backed:
+        durable_paths.append(store.database_path.with_name("core.sqlite3-wal"))
+    bytes_before = {path: path.read_bytes() for path in durable_paths}
+
+    report = doctor(data_dir=active)
+
+    assert report["integrity"]["ok"] is True
+    assert report["integrity"]["verified_on_copy"] is True
+    assert report["integrity"]["input_modified"] is False
+    assert "rebuilt" not in report["integrity"]["fts"]
+    assert report["integrity"]["fts"]["rebuilt_on_copy"] is True
+    assert report["integrity"]["database"] == str(store.database_path)
+    assert {path: path.read_bytes() for path in durable_paths} == bytes_before
+    assert _complete_vault_fingerprint(store.database_path) == prior
+    _assert_schema19_reader(store.database_path)
+
+
+def test_doctor_does_not_create_missing_vault(tmp_path: Path) -> None:
+    active = tmp_path / "missing"
+    report = doctor(data_dir=active)
+    assert report["database_present"] is False
+    assert report["integrity"] is None
+    assert not active.exists()
+
+
+def test_historical_doctor_skips_locked_vault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    active = tmp_path / "active"
+    store, _linked_id, _source_id, _editable_id = _seed_schema19_vault(active, monkeypatch)
+    before = store.database_path.read_bytes()
+    with FileLock(str(active / "core.lock"), timeout=0):
+        report = doctor(data_dir=active)
+    assert report["core_lock_held"] is True
+    assert report["integrity"] is None
+    assert store.database_path.read_bytes() == before
+
+
+def test_historical_rollback_without_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, _linked_id, source_id, editable_id = _seed_schema19_vault(
+        tmp_path / "rollback", monkeypatch
+    )
+    _edit_historical_vault(store, editable_id)
+    prior = _complete_vault_fingerprint(store.database_path)
+    active = tmp_path / "missing-active"
+
+    result = rollback_active_vault(store.database_path.parent, data_dir=active)
+
+    assert result["status"] == "rollback_complete"
+    assert result["displaced_failed_cutover"] == []
+    _assert_historical_state(
+        active / "core.sqlite3", record_id=editable_id, source_id=source_id, fingerprint=prior
+    )
+
+
+def test_cutover_without_active_keeps_forward_verifier(tmp_path: Path) -> None:
+    isolated = tmp_path / "isolated"
+    record_id = _seed_vault(isolated)
+    active = tmp_path / "missing-active"
+    rollback = tmp_path / "rollback"
+
+    result = cutover_active_vault(isolated, data_dir=active, rollback_path=rollback)
+
+    assert result["status"] == "cutover_complete"
+    assert result["preserved_from_active"] == []
+    assert result["integrity"]["fts"]["rebuilt"] is True
+    assert not (rollback / "core.sqlite3").exists()
+    assert CoreStore(active / "core.sqlite3").get_record(record_id).id == record_id
 
 
 def _pathological_json(kind: str) -> bytes:

@@ -501,7 +501,7 @@ def carry_forward_purge_tombstones(
 
 
 def verify_vault_integrity(database_path: Path) -> dict[str, Any]:
-    """Run bounded, content-free recovery integrity checks on a vault database.
+    """Verify and prepare a forward vault, including migrations and index repairs.
 
     Does not report `integrity: verified` unless every check succeeds.
     """
@@ -637,13 +637,19 @@ def _verify_preserved_vault_integrity(database_path: Path) -> dict[str, Any]:
         else:
             with tempfile.TemporaryDirectory(prefix="atc-recovery-verify-") as temporary:
                 snapshot = Path(temporary) / ACTIVE_DB_NAME
-                _materialize_single_file_database(database_path, snapshot)
+                _materialize_single_file_database(database_path, snapshot, read_only_source=True)
                 summary = verify_vault_integrity(snapshot)
     except (OSError, sqlite3.Error) as error:
         summary = {"ok": False, "label": "failed", "error": type(error).__name__}
     # Do not expose a deleted temporary path or imply repairs ran on the input.
     summary["database"] = str(database_path)
     summary["verified_on_copy"] = True
+    summary["input_modified"] = False
+    fts = summary.get("fts")
+    if isinstance(fts, dict):
+        fts["rebuilt_on_copy"] = fts.pop("rebuilt", False)
+    if summary.get("integrity_groups") == "rebuilt":
+        summary["integrity_groups"] = "rebuilt_on_copy"
     return summary
 
 
@@ -685,7 +691,9 @@ def _refuse_nonempty_directory(path: Path, *, label: str) -> None:
         raise RecoveryError(f"{label} is not empty: {path}. Choose a new empty directory.")
 
 
-def _materialize_single_file_database(source_db: Path, destination_db: Path) -> None:
+def _materialize_single_file_database(
+    source_db: Path, destination_db: Path, *, read_only_source: bool = False
+) -> None:
     """Copy a consistent single-file SQLite database onto the same volume stage."""
 
     if destination_db.exists():
@@ -696,7 +704,13 @@ def _materialize_single_file_database(source_db: Path, destination_db: Path) -> 
     try:
         # Explicit close order matters on Windows; context managers can leave the
         # destination handle open long enough for replace/unlink to fail.
-        source = sqlite3.connect(str(source_db), timeout=30)
+        # mode=ro still reads committed WAL frames. Do not use immutable=1:
+        # it bypasses WAL and would verify a stale main-file-only view.
+        source = (
+            sqlite3.connect(f"{source_db.resolve().as_uri()}?mode=ro", uri=True, timeout=30)
+            if read_only_source
+            else sqlite3.connect(str(source_db), timeout=30)
+        )
         try:
             source.execute("PRAGMA busy_timeout=30000")
             destination = sqlite3.connect(str(temporary), timeout=30)
@@ -1166,10 +1180,11 @@ def resume_purge_jobs(*, data_dir: Path | None = None, limit: int = 10) -> dict[
 def doctor(*, data_dir: Path | None = None) -> dict[str, Any]:
     paths = RecoveryPaths.for_data_dir(data_dir)
     lock_held = False
-    try:
-        require_core_stopped(paths.config)
-    except RecoveryError:
-        lock_held = True
+    if paths.config.data_dir.is_dir():
+        try:
+            require_core_stopped(paths.config)
+        except RecoveryError:
+            lock_held = True
     integrity: dict[str, Any] | None = None
     if paths.active_database.is_file() and not lock_held:
         integrity = _verify_preserved_vault_integrity(paths.active_database)
