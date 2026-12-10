@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import allthecontext.windows_update_helper as helper_module
 import pytest
 from allthecontext.desktop import main as desktop_main
-from allthecontext.models import CandidateInput
+from allthecontext.models import CandidateInput, ClientCreate
 from allthecontext.recovery_admin import (
     RecoveryError,
     RecoveryPaths,
@@ -44,6 +46,129 @@ def _seed_vault(data_dir: Path, *, content: str = "Prefer fiction recovery short
     )
     assert observation.record_id is not None
     return observation.record_id
+
+
+def _seed_schema19_vault(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[CoreStore, str, str, str]:
+    """Build the real predecessor schema forwards, never downgrade a current DB."""
+
+    store = CoreStore(data_dir / "core.sqlite3")
+    migrations = (
+        Path(__file__).parents[2]
+        / "packages/allthecontext/src/allthecontext/migrations/core"
+    )
+    with closing(sqlite3.connect(store.database_path)) as connection:
+        connection.execute(
+            "CREATE TABLE schema_migrations "
+            "(version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at TEXT NOT NULL)"
+        )
+        for migration in sorted(migrations.glob("[0-9][0-9][0-9]_*.sql")):
+            version = int(migration.name.split("_", 1)[0])
+            if version > 19:
+                break
+            connection.executescript(migration.read_text(encoding="utf-8"))
+            connection.execute(
+                "INSERT INTO schema_migrations VALUES(?,?,?)",
+                (version, migration.name, "2026-01-01T00:00:00+00:00"),
+            )
+        # These derived/barrier tables also existed before migration 020.
+        CoreStore._ensure_archive_identity_index_tx(connection)
+        CoreStore._ensure_archive_purge_barriers_tx(connection)
+        CoreStore._ensure_archive_source_less_purge_barriers_tx(connection)
+        connection.commit()
+    # Only fixture initialization skips the latest migration. Recovery and its
+    # verifier run unpatched, including all migration and index repair code.
+    with monkeypatch.context() as setup:
+        setup.setattr(store, "migrate", lambda: 19)
+        store.initialize_vault("Fiction predecessor vault")
+    client, _token = store.create_client(
+        ClientCreate(name="Fiction historical reader", scopes=["context:read"])
+    )
+    source = store.add_source(
+        b"Fiction original source bytes.\r\n\x00",
+        source_service="fiction",
+        source_type="manual",
+        filename="fiction.txt",
+    )
+    linked = store.add_candidate(
+        CandidateInput(
+            kind="goal",
+            content="Fiction source-linked goal before export.",
+            source_id=source.id,
+            source_service="fiction",
+            source_type="manual",
+            source_reference="fiction:original",
+            allowed_clients=[client.id],
+            denied_clients=["fiction-denied-reader"],
+            explicit_user_statement=True,
+        )
+    )
+    editable = store.add_candidate(
+        CandidateInput(
+            kind="interaction_preference",
+            content="Fiction preference before export.",
+            explicit_user_statement=True,
+        )
+    )
+    purged = store.add_candidate(
+        CandidateInput(kind="goal", content="Fiction retired goal.", explicit_user_statement=True)
+    )
+    assert linked.record_id and editable.record_id and purged.record_id
+    store.purge(
+        "record", purged.record_id, confirmation=f"PURGE RECORD {purged.record_id}", compact=False
+    )
+    store.revoke_client(client.id)
+    with store.transaction() as connection:
+        connection.execute(
+            "INSERT INTO capture_sources"
+            "(id,vault_id,provider,account_label,created_at,updated_at) "
+            "VALUES('fiction-capture',?,'fake','fiction-account',?,?)",
+            (store.vault_id(), "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00"),
+        )
+        connection.execute(
+            "INSERT INTO capture_checkpoints(source_id,generation,cursor,updated_at) "
+            "VALUES('fiction-capture',3,'fiction-cursor',?)",
+            ("2026-01-01T00:00:00+00:00",),
+        )
+    _assert_schema19_reader(store.database_path)
+    return store, linked.record_id, source.id, editable.record_id
+
+
+def _assert_schema19_reader(database: Path) -> None:
+    """A fresh reader requires the old migration ledger and actual old table key."""
+
+    with closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)) as connection:
+        assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 19
+        assert connection.execute("SELECT schema_version FROM vaults").fetchone()[0] == 19
+        primary_key = [
+            row[1] for row in connection.execute("PRAGMA table_info(purge_tombstones)") if row[5]
+        ]
+        assert primary_key == ["stable_id"]
+
+
+def _complete_vault_fingerprint(database: Path) -> str:
+    """Include schema, sources, ACLs, credentials, checkpoints, history and barriers."""
+
+    with closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)) as connection:
+        return hashlib.sha256("\n".join(connection.iterdump()).encode("utf-8")).hexdigest()
+
+
+def _export_snapshot(store: CoreStore, root: Path, passphrase: str) -> Path:
+    # Current export itself migrates/repairs its input. Export a disposable copy
+    # so the stopped predecessor active vault remains genuinely at schema 19.
+    export_dir = root / "export-snapshot"
+    export_dir.mkdir()
+    with (
+        closing(sqlite3.connect(store.database_path)) as source,
+        closing(sqlite3.connect(export_dir / "core.sqlite3")) as destination,
+    ):
+        source.backup(destination)
+    exported = root / "backup.atcexp"
+    export_active_vault(exported, data_dir=export_dir, passphrase=passphrase)
+    return exported
 
 
 def _pathological_json(kind: str) -> bytes:

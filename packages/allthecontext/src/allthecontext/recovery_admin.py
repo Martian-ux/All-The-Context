@@ -621,6 +621,32 @@ def verify_vault_integrity(database_path: Path) -> dict[str, Any]:
     return summary
 
 
+def _verify_preserved_vault_integrity(database_path: Path) -> dict[str, Any]:
+    """Run the full, mutating verifier on a disposable SQLite snapshot only.
+
+    A historical vault must retain its schema and durable state. SQLite backup
+    includes committed WAL work; copying just the main file could lose it. Keep
+    migration, FTS repair, and integrity-group repair off the preserved input,
+    rollback stage, and restored active database alike.
+    """
+
+    summary: dict[str, Any] = {"ok": False, "label": "failed"}
+    try:
+        if not database_path.is_file():
+            summary["error"] = "database_missing"
+        else:
+            with tempfile.TemporaryDirectory(prefix="atc-recovery-verify-") as temporary:
+                snapshot = Path(temporary) / ACTIVE_DB_NAME
+                _materialize_single_file_database(database_path, snapshot)
+                summary = verify_vault_integrity(snapshot)
+    except (OSError, sqlite3.Error) as error:
+        summary = {"ok": False, "label": "failed", "error": type(error).__name__}
+    # Do not expose a deleted temporary path or imply repairs ran on the input.
+    summary["database"] = str(database_path)
+    summary["verified_on_copy"] = True
+    return summary
+
+
 def _paths_overlap(left: Path, right: Path) -> bool:
     left_resolved = left.expanduser().resolve()
     right_resolved = right.expanduser().resolve()
@@ -829,7 +855,7 @@ def cutover_active_vault(
             _materialize_single_file_database(active_db, rollback_db)
             preserved = True
             _inject_boundary(inject_failure, "after_preserve", label="cutover")
-            rollback_check = verify_vault_integrity(rollback_db)
+            rollback_check = _verify_preserved_vault_integrity(rollback_db)
             if not rollback_check.get("ok"):
                 raise RecoveryError(
                     "Rollback preserve of the prior active vault failed integrity verification."
@@ -869,7 +895,7 @@ def cutover_active_vault(
                     staging_name=f"{STAGED_DB_NAME}.cutover-restore",
                 )
             if active_db.is_file():
-                verify_vault_integrity(active_db)
+                _verify_preserved_vault_integrity(active_db)
         except Exception as restore_error:
             raise RecoveryError(
                 f"Cutover failed ({error}); automatic restore of prior active vault "
@@ -912,7 +938,7 @@ def rollback_active_vault(
             "Rollback directory must be on the same volume as the active data directory."
         )
 
-    precheck = verify_vault_integrity(rollback_db)
+    precheck = _verify_preserved_vault_integrity(rollback_db)
     if not precheck.get("ok"):
         raise RecoveryError("Rollback vault failed integrity verification; refusing to apply.")
 
@@ -928,7 +954,7 @@ def rollback_active_vault(
         if staged.exists():
             staged.unlink()
         _materialize_single_file_database(rollback_db, staged)
-        staged_check = verify_vault_integrity(staged)
+        staged_check = _verify_preserved_vault_integrity(staged)
         if not staged_check.get("ok"):
             raise RecoveryError("Staged rollback candidate failed integrity verification.")
         _inject_boundary(inject_failure, "after_stage", label="rollback")
@@ -938,7 +964,7 @@ def rollback_active_vault(
             _materialize_single_file_database(active_db, failed_db)
             preserved_failed = True
             _inject_boundary(inject_failure, "after_preserve", label="rollback")
-            failed_check = verify_vault_integrity(failed_db)
+            failed_check = _verify_preserved_vault_integrity(failed_db)
             if not failed_check.get("ok"):
                 raise RecoveryError(
                     "Preserve of the current active vault failed integrity verification."
@@ -950,7 +976,7 @@ def rollback_active_vault(
         _clear_active_sidecars(active_dir)
         _inject_boundary(inject_failure, "after_replace", label="rollback")
 
-        postcheck = verify_vault_integrity(active_db)
+        postcheck = _verify_preserved_vault_integrity(active_db)
         if not postcheck.get("ok"):
             raise RecoveryError("Active vault failed integrity verification after rollback.")
         return {
@@ -975,7 +1001,7 @@ def rollback_active_vault(
                     staging_name=f"{STAGED_DB_NAME}.rollback-restore",
                 )
             if active_db.is_file():
-                verify_vault_integrity(active_db)
+                _verify_preserved_vault_integrity(active_db)
         except Exception as restore_error:
             raise RecoveryError(
                 f"Rollback failed ({error}); restoring displaced active also failed "
@@ -1146,7 +1172,7 @@ def doctor(*, data_dir: Path | None = None) -> dict[str, Any]:
         lock_held = True
     integrity: dict[str, Any] | None = None
     if paths.active_database.is_file() and not lock_held:
-        integrity = verify_vault_integrity(paths.active_database)
+        integrity = _verify_preserved_vault_integrity(paths.active_database)
     startup_diagnostic = startup_recovery_diagnostic(
         paths.config.data_dir / "updates" / STARTUP_RECOVERY_DIAGNOSTIC_NAME
     )
