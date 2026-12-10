@@ -6,6 +6,38 @@ live/private client/provider, and release acceptance remain separate gates.
 Earlier evidence is retained only as historical context and does not become
 evidence for this checkout.
 
+### 2026-12-10 PR137 CI repair contracts
+
+These changes preserve the accepted recovery source and regressions. The native
+controller owns Windows/runtime, rollback, full-suite, audit and wheel execution;
+independent review and fresh hosted qualification remain required.
+
+| Requirement | Source and regression contract |
+|---|---|
+| Scoped dependency candidate, with audit still mandatory | `pyproject.toml` requires filelock `>=4.3.0,<5`; `uv.lock` selects 4.3.0 and preserves other dependency records. `test_filelock_floor_and_lock_exclude_captured_vulnerable_versions` checks actual metadata/lock consistency and excludes captured affected versions; it does not replace a fresh pinned audit. |
+| Positive busy and cancellation independent of host speed | `test_forwarding_pending_capacity_cancellation_and_decommission_cleanup` freezes the real broker clock, requires two pending requests to reject a third, checks cancellation releases a slot and verifies purge clears request/rate/Core-state tables. |
+| Expiry releases capacity and invalidates claims | `test_forwarding_expiry_releases_pending_capacity` advances controlled time by three seconds past a two-second TTL for queued and claimed requests, admits replacement, rejects expired cancellation/answer and claims only surviving requests. Product TTL is unchanged. |
+| Rate, privacy and cleanup stay enforced | `test_forwarding_rate_window_and_purge` reaches the real per-client limit, advances the rate window and purges. Existing one-time answer, plaintext-footprint, permission, handle-release and restart/wait cleanup checks remain in `test_edge_forwarding.py`. |
+| Bounded start then joint terminal observation | `_wait_for_windows_uninstall_terminal` bounds entry observation separately, retains terminal marker plus receipt, rejects observations after the deadline even when files exist, and records safe phase snapshots. Controlled-clock positive prompt/delayed-start, missing receipt/terminal and late/missing entry/terminal controls are in `test_desktop_runtime.py`. |
+| Real removal and failure contracts, with safe phase evidence | `_schedule_windows_install_removal` adds numeric stopwatch durations without changing detached launch, retries, receipt-first terminal publication or exit success criteria. The real short-lived-child and locked-target tests retain complete-removal/failure assertions, validate numeric timing and clean their own observation artifacts on success. Failure artifacts remain available through the existing hosted upload patterns. |
+| No invented hosted cause or inherited acceptance | Phase budgets and receipt timings instrument the next qualification. The earlier hosted artifact proves eventual success only; no exact missed-deadline cause is claimed. Native checks, exact pinned audit, distinct review and new hosted source-bound checks must supply their own evidence. |
+
+### 2026-12-10 historical recovery preservation
+
+These source/test contracts preserve the prior vault independently of the
+encrypted-export snapshot. Native execution, independent review and installed
+rollback acceptance retain their separate evidence requirements.
+
+| Requirement | Source and regression contract |
+|---|---|
+| Preserve the actual predecessor schema and complete latest state | `recovery_admin.py::_verify_preserved_vault_integrity` verifies a disposable SQLite backup. `test_historical_cutover_and_rollback_preserve_schema_and_latest_state` drives public restore/cutover/rollback with a source-linked schema-19 vault, checkpoint, post-export edit, source bytes, ACL/revocation and purge state. Its complete logical fingerprint and fresh old-schema readers check the cutover preserve, explicit rollback input and restored active. |
+| Legitimate historical fixture without reverse migration | `_seed_schema19_vault` applies migrations 001–019 plus pre-020 derived/barrier setup; `_assert_schema19_reader` requires every original migration, vault schema 19, clean SQLite/foreign keys and the original `stable_id` purge key. Only fixture initialization substitutes `migrate`; recovery verification is unpatched. |
+| Forward restore/cutover still upgrades and fully verifies | The cross-schema journey requires backup records and source bytes at schema 20 after cutover and the real forward FTS repair report. Existing same-schema recovery and non-resurrection cases remain in `test_recovery_admin.py`. |
+| Include committed WAL work and retain replacement safety | `_materialize_single_file_database` retains SQLite backup and same-volume replace. The historical verifier uses `mode=ro`, never immutable/main-file-only copying. The cross-schema WAL variant and `test_historical_rollback_reads_committed_wal` use a stopped writer, require nonempty WAL and an unchanged main file before recovery, then check the latest committed state. Existing subprocess crash boundaries remain native-owned. |
+| Preserve historical compensation and no-prior branches | `test_historical_cutover_soft_failure_keeps_exact_prior` and `test_historical_rollback_soft_failure_keeps_displaced_schema` cover stage, preserve and replace boundaries with exact historical fingerprints. `test_historical_rollback_without_active` and `test_cutover_without_active_keeps_forward_verifier` exercise the guards when there is no prior active database. |
+| Reject invalid recovery sources without repairing them | `test_historical_rollback_refuses_invalid_input_without_repair` rejects corrupt SQLite, dangling foreign keys and invalid source bytes while retaining the input and active state. `test_historical_cutover_refuses_invalid_preserve` prevents replacement when the prior preserve fails full verification. |
+| Doctor is read-only and reports copy-only repairs honestly | `test_historical_doctor_verifies_only_copy` includes damaged FTS and both single-file and WAL inputs; it requires unchanged durable bytes and schema, `verified_on_copy`, `input_modified: false` and `rebuilt_on_copy`. Separate missing/locked-vault cases check no initialization and no verification while Core holds its lock. |
+
 ### 2026-11-21 beta.8 dependency and fixture invariants
 
 These are objective source requirements; native validation, independent review,

@@ -1651,6 +1651,8 @@ def _schedule_windows_install_removal(install_dir: Path) -> None:
     environment[WINDOWS_INSTALL_REMOVAL_LIFECYCLE_ENV] = str(lifecycle_path)
     _write_windows_install_removal_marker(lifecycle_path, "launch_requested")
     script = (
+        "$atcHelperTimer=[System.Diagnostics.Stopwatch]::StartNew();"
+        "$atcCallerTimer=$null;$atcRemovalTimer=$null;"
         "$atcLifecyclePath=$env:ATC_UNINSTALL_LIFECYCLE_PATH;"
         "function Write-AtcRemovalMarker{"
         "param([string]$atcPhase);"
@@ -1673,7 +1675,10 @@ def _schedule_windows_install_removal(install_dir: Path) -> None:
         "caller_wait='not_run';"
         "removal='not_started';"
         "attempt_count=0;"
-        "error_code='unknown'"
+        "error_code='unknown';"
+        # Numeric durations only: never serialize target paths, process details
+        # or exception text into the detached helper's diagnostic receipt.
+        "timing_ms=[ordered]@{caller_wait=0;removal=0;helper_before_receipt=0}"
         "};"
         "function Write-AtcRemovalResult{"
         "try{"
@@ -1689,6 +1694,7 @@ def _schedule_windows_install_removal(install_dir: Path) -> None:
         "};"
         "$atcExitCode=1;"
         "try{"
+        "$atcCallerTimer=[System.Diagnostics.Stopwatch]::StartNew();"
         "$atcProcessId=[int]$env:ATC_UNINSTALL_PID;"
         # Capture the process object while the caller is still alive. Waiting
         # by PID alone can observe a different process after rapid PID reuse
@@ -1699,11 +1705,13 @@ def _schedule_windows_install_removal(install_dir: Path) -> None:
         "$atcProcess.WaitForExit();"
         "$atcResult.caller_wait='completed'"
         "}else{$atcResult.caller_process='not_found';$atcResult.caller_wait='not_required'};"
+        "$atcCallerTimer.Stop();"
         # A frozen one-file executable has an outer bootloader process around
         # the Python child.  The child can be gone while the bootloader still
         # has the installed executable open, so one removal attempt can leave
         # only AllTheContext.exe behind.  Retry for a bounded period while the
         # final process and transient antivirus/indexer handles unwind.
+        "$atcRemovalTimer=[System.Diagnostics.Stopwatch]::StartNew();"
         f"for($atcAttempt=0;$atcAttempt -lt {WINDOWS_INSTALL_REMOVAL_ATTEMPTS};"
         "$atcAttempt++){"
         "$atcResult.attempt_count=$atcAttempt+1;"
@@ -1732,6 +1740,11 @@ def _schedule_windows_install_removal(install_dir: Path) -> None:
         "$atcResult.error_code='helper_failed'"
         "}"
         "finally{"
+        "if($null -ne $atcCallerTimer){"
+        "$atcResult.timing_ms.caller_wait=[long]$atcCallerTimer.ElapsedMilliseconds};"
+        "if($null -ne $atcRemovalTimer){"
+        "$atcResult.timing_ms.removal=[long]$atcRemovalTimer.ElapsedMilliseconds};"
+        "$atcResult.timing_ms.helper_before_receipt=[long]$atcHelperTimer.ElapsedMilliseconds;"
         "Write-AtcRemovalResult;"
         "if($atcResult.outcome -eq 'success' -and $atcReceiptWritten){$atcExitCode=0};"
         "if($atcReceiptWritten){Write-AtcRemovalMarker 'terminal'};"

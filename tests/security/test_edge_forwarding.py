@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from allthecontext.config import CoreConfig
@@ -10,6 +11,7 @@ from allthecontext.core.service import CoreService
 from allthecontext.edge_claim import generate_claim
 from allthecontext.edge_connection import EdgeConnectionStore, EdgeSyncManager
 from allthecontext.models import ApprovalRequest, Availability, CandidateInput, Sensitivity
+from allthecontext.relay import forwarding
 from allthecontext.relay.forwarding import EdgeForwardingBroker, ForwardingError
 from allthecontext.relay.service import SQLiteRelayStore
 
@@ -92,7 +94,12 @@ def test_forwarding_broker_releases_sqlite_handles_after_each_operation(tmp_path
     moved.replace(database)
 
 
-def test_forwarding_expiry_rate_concurrency_and_decommission_cleanup(tmp_path: Path) -> None:
+def test_forwarding_pending_capacity_cancellation_and_decommission_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Exercise the real broker without spending the first request's TTL on
+    # encryption and SQLite work on a busy host.
+    monkeypatch.setattr(forwarding, "time", SimpleNamespace(time=lambda: 1000.0))
     broker, _ = _broker(tmp_path / "edge.sqlite3")
     first = broker.enqueue(
         client_id="edge:chatgpt",
@@ -114,9 +121,86 @@ def test_forwarding_expiry_rate_concurrency_and_decommission_cleanup(tmp_path: P
             operation="search_context",
             payload={},
         )
+    assert broker.status() == {"queued": 2, "claimed": 0}
     assert broker.cancel(first)
+    replacement = broker.enqueue(
+        client_id="edge:chatgpt",
+        client_scopes=["context:read"],
+        operation="search_context",
+        payload={},
+    )
+    assert broker.cancel(replacement)
     broker.purge()
     assert broker.status() == {"queued": 0, "claimed": 0}
+    with sqlite3.connect(broker.database_path) as connection:
+        for table in (
+            "edge_forward_requests",
+            "edge_forward_rate_events",
+            "edge_forward_core_state",
+        ):
+            assert connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+def test_forwarding_expiry_releases_pending_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, claimed: bool
+) -> None:
+    now = 1000.0
+    monkeypatch.setattr(forwarding, "time", SimpleNamespace(time=lambda: now))
+    broker, _ = _broker(tmp_path / "edge.sqlite3")
+    first = broker.enqueue(
+        client_id="edge:chatgpt",
+        client_scopes=["context:read"],
+        operation="search_context",
+        payload={},
+        ttl_seconds=2,
+    )
+    if claimed:
+        expired_claim = broker.claim()[0]
+    second = broker.enqueue(
+        client_id="edge:chatgpt",
+        client_scopes=["context:read"],
+        operation="search_context",
+        payload={},
+    )
+    now += 3.0
+    replacement = broker.enqueue(
+        client_id="edge:chatgpt",
+        client_scopes=["context:read"],
+        operation="search_context",
+        payload={},
+    )
+    assert not broker.cancel(first)
+    if claimed:
+        with pytest.raises(ForwardingError, match="no longer active"):
+            broker.answer(first, str(expired_claim["claim_token"]), {"items": []})
+    assert {item["request_id"] for item in broker.claim()} == {second, replacement}
+    assert broker.cancel(second)
+    assert broker.cancel(replacement)
+    assert broker.status() == {"queued": 0, "claimed": 0}
+
+
+def test_forwarding_rate_window_and_purge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 1000.0
+    monkeypatch.setattr(forwarding, "time", SimpleNamespace(time=lambda: now))
+    broker, _ = _broker(tmp_path / "edge.sqlite3")
+
+    def enqueue() -> str:
+        return broker.enqueue(
+            client_id="edge:chatgpt",
+            client_scopes=["context:read"],
+            operation="search_context",
+            payload={},
+        )
+
+    for _ in range(forwarding.MAX_REQUESTS_PER_MINUTE):
+        assert broker.cancel(enqueue())
+    with pytest.raises(ForwardingError, match="rate limit"):
+        enqueue()
+    now += 61.0
+    assert broker.cancel(enqueue())
+    broker.purge()
+    assert broker.cancel(enqueue())
 
 
 def test_core_executes_only_authorized_core_available_records(

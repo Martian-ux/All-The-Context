@@ -49,6 +49,12 @@ from allthecontext.release_manifest import ManifestError
 from allthecontext.storage import CoreStore
 from allthecontext.windows_bootstrap_install import BootstrapInstallError
 
+# Give launch/start its own bounded observation phase, capped by the former
+# combined success window. After entry, keep the existing execution observation
+# budgets (35 seconds for success, five for the one-attempt locked target).
+# This separates phases; it does not establish the old hosted timeout's cause.
+WINDOWS_UNINSTALL_START_OBSERVATION_SECONDS = WINDOWS_INSTALL_REMOVAL_TIMEOUT_SECONDS + 5.0
+
 
 def _retain_windows_uninstall_assertion_evidence(lifecycle_path: Path) -> None:
     """Leave one empty, narrowly scoped marker when a native assertion fails."""
@@ -84,27 +90,86 @@ def _wait_for_windows_uninstall_terminal(
     diagnostics_path: Path,
     lifecycle_path: Path,
     *,
-    deadline: float,
+    launched_at: float,
+    start_timeout: float,
+    execution_timeout: float,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> None:
-    """Wait for the helper's terminal marker and its published receipt together."""
+    """Bound start observation, then require joint terminal evidence in time.
 
+    These are observer budgets, not measurements of the helper's actual start
+    time. Its content-free receipt durations provide complementary phase data.
+    """
+
+    entry_path = lifecycle_path.with_name(f"{lifecycle_path.name}.entry")
     terminal_path = lifecycle_path.with_name(f"{lifecycle_path.name}.terminal")
+    observation_started_at = clock()
+    entry_observed_at: float | None = None
+
+    def record(outcome: str, observed_at: float) -> None:
+        try:
+            observation = {
+                "schema_version": 1,
+                "outcome": outcome,
+                "elapsed_seconds": round(observed_at - launched_at, 6),
+                "observation_started_seconds": round(observation_started_at - launched_at, 6),
+                "entry_observed_seconds": (
+                    None if entry_observed_at is None else round(entry_observed_at - launched_at, 6)
+                ),
+                "start_budget_seconds": start_timeout,
+                "execution_budget_seconds": execution_timeout,
+                "entry_present": entry_path.exists(),
+                "terminal_present": terminal_path.exists(),
+                "receipt_present": diagnostics_path.exists(),
+            }
+            lifecycle_path.with_name(f"{lifecycle_path.name}.observation.json").write_text(
+                json.dumps(observation, sort_keys=True) + "\n", encoding="utf-8"
+            )
+        except OSError:
+            print("could not retain Windows uninstall phase observation", file=sys.stderr)
+
     while True:
+        now = clock()
+        # Check the deadline before accepting files. A delayed poll which sees
+        # eventual success must still fail its original observation budget.
+        deadline = (
+            launched_at + start_timeout
+            if entry_observed_at is None
+            else entry_observed_at + execution_timeout
+        )
+        remaining = deadline - now
+        if remaining <= 0:
+            phase = "start" if entry_observed_at is None else "terminal"
+            record(f"{phase}_timeout", now)
+            raise AssertionError(
+                f"bounded {phase} completion criterion was not met: "
+                "expected helper entry, then terminal marker and receipt"
+            )
+        if entry_observed_at is None:
+            if not entry_path.exists():
+                sleep(min(0.1, remaining))
+                continue
+            now = clock()
+            if now >= deadline:
+                continue
+            entry_observed_at = now
+            deadline = entry_observed_at + execution_timeout
         if terminal_path.exists() and diagnostics_path.exists():
+            now = clock()
+            if now >= deadline:
+                continue
+            record("terminal_observed", now)
             return
         remaining = deadline - clock()
         if remaining <= 0:
-            raise AssertionError(
-                "bounded terminal completion criterion was not met: "
-                "expected terminal marker and receipt"
-            )
+            continue
         sleep(min(0.1, remaining))
 
 
+@pytest.mark.parametrize("entry_delay", [0.0, 0.4])
 def test_windows_uninstall_terminal_observation_waits_for_delayed_completion(
-    tmp_path: Path,
+    tmp_path: Path, entry_delay: float
 ) -> None:
     diagnostics_path = tmp_path / "terminal.json"
     lifecycle_path = tmp_path / "helper-lifecycle"
@@ -116,28 +181,54 @@ def test_windows_uninstall_terminal_observation_waits_for_delayed_completion(
     def delayed_sleep(interval: float) -> None:
         nonlocal elapsed
         elapsed += interval
-        if elapsed >= 0.1:
+        if elapsed >= entry_delay:
+            lifecycle_path.with_name(f"{lifecycle_path.name}.entry").write_bytes(b"")
+        if elapsed >= entry_delay + 0.1:
             diagnostics_path.write_text("{}\n", encoding="utf-8")
-        if elapsed >= 0.2:
+        if elapsed >= entry_delay + 0.2:
             lifecycle_path.with_name(f"{lifecycle_path.name}.terminal").write_bytes(b"")
 
+    if entry_delay == 0:
+        lifecycle_path.with_name(f"{lifecycle_path.name}.entry").write_bytes(b"")
     _wait_for_windows_uninstall_terminal(
         diagnostics_path,
         lifecycle_path,
-        deadline=1.0,
+        launched_at=0.0,
+        start_timeout=0.5,
+        execution_timeout=0.35,
         clock=clock,
         sleep=delayed_sleep,
     )
 
-    assert elapsed >= 0.2
+    assert elapsed >= entry_delay + 0.2
+    observation = json.loads((tmp_path / "helper-lifecycle.observation.json").read_text())
+    assert observation["outcome"] == "terminal_observed"
+    assert observation["entry_observed_seconds"] == entry_delay
+    assert set(observation) == {
+        "schema_version",
+        "outcome",
+        "elapsed_seconds",
+        "observation_started_seconds",
+        "entry_observed_seconds",
+        "start_budget_seconds",
+        "execution_budget_seconds",
+        "entry_present",
+        "terminal_present",
+        "receipt_present",
+    }
 
 
-def test_windows_uninstall_terminal_observation_rejects_receipt_without_terminal(
-    tmp_path: Path,
+@pytest.mark.parametrize("missing", ["receipt", "terminal"])
+def test_windows_uninstall_terminal_observation_requires_both_publications(
+    tmp_path: Path, missing: str
 ) -> None:
     diagnostics_path = tmp_path / "terminal.json"
     lifecycle_path = tmp_path / "helper-lifecycle"
-    diagnostics_path.write_text("{}\n", encoding="utf-8")
+    lifecycle_path.with_name(f"{lifecycle_path.name}.entry").write_bytes(b"")
+    if missing == "terminal":
+        diagnostics_path.write_text("{}\n", encoding="utf-8")
+    else:
+        lifecycle_path.with_name(f"{lifecycle_path.name}.terminal").write_bytes(b"")
     elapsed = 0.0
 
     def clock() -> float:
@@ -151,12 +242,93 @@ def test_windows_uninstall_terminal_observation_rejects_receipt_without_terminal
         _wait_for_windows_uninstall_terminal(
             diagnostics_path,
             lifecycle_path,
-            deadline=0.25,
+            launched_at=0.0,
+            start_timeout=0.5,
+            execution_timeout=0.25,
             clock=clock,
             sleep=bounded_sleep,
         )
 
-    assert not lifecycle_path.with_name(f"{lifecycle_path.name}.terminal").exists()
+    observation = json.loads((tmp_path / "helper-lifecycle.observation.json").read_text())
+    assert observation["outcome"] == "terminal_timeout"
+    assert observation[f"{missing}_present"] is False
+
+
+@pytest.mark.parametrize("phase", ["start", "terminal"])
+@pytest.mark.parametrize("eventually_published", [False, True])
+def test_windows_uninstall_observation_rejects_late_or_missing_phase(
+    tmp_path: Path, phase: str, eventually_published: bool
+) -> None:
+    diagnostics_path = tmp_path / "terminal.json"
+    lifecycle_path = tmp_path / "helper-lifecycle"
+    elapsed = 0.0
+    if phase == "terminal":
+        lifecycle_path.with_name(f"{lifecycle_path.name}.entry").write_bytes(b"")
+
+    def late_sleep(_interval: float) -> None:
+        nonlocal elapsed
+        elapsed = 0.3
+        if eventually_published:
+            # The poll resumes after the deadline with all evidence present.
+            # This models the old hosted artifact's eventual success, not an
+            # observation within the promised window.
+            lifecycle_path.with_name(f"{lifecycle_path.name}.entry").write_bytes(b"")
+            lifecycle_path.with_name(f"{lifecycle_path.name}.terminal").write_bytes(b"")
+            diagnostics_path.write_text("{}\n", encoding="utf-8")
+
+    with pytest.raises(AssertionError, match=f"bounded {phase} completion"):
+        _wait_for_windows_uninstall_terminal(
+            diagnostics_path,
+            lifecycle_path,
+            launched_at=0.0,
+            start_timeout=0.25,
+            execution_timeout=0.25,
+            clock=lambda: elapsed,
+            sleep=late_sleep,
+        )
+    observation = json.loads((tmp_path / "helper-lifecycle.observation.json").read_text())
+    assert observation["outcome"] == f"{phase}_timeout"
+    assert observation["elapsed_seconds"] == 0.3
+    assert observation["terminal_present"] is eventually_published
+
+
+def test_windows_uninstall_observation_rejects_publication_seen_after_slow_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    diagnostics_path = tmp_path / "terminal.json"
+    lifecycle_path = tmp_path / "helper-lifecycle"
+    diagnostics_path.write_text("{}\n", encoding="utf-8")
+    for phase in ("entry", "terminal"):
+        lifecycle_path.with_name(f"{lifecycle_path.name}.{phase}").write_bytes(b"")
+    elapsed = 0.0
+    real_exists = Path.exists
+
+    def delayed_exists(path: Path) -> bool:
+        nonlocal elapsed
+        if path == diagnostics_path:
+            elapsed = 0.3
+        return real_exists(path)
+
+    monkeypatch.setattr(Path, "exists", delayed_exists)
+    with pytest.raises(AssertionError, match="bounded terminal completion"):
+        _wait_for_windows_uninstall_terminal(
+            diagnostics_path,
+            lifecycle_path,
+            launched_at=0.0,
+            start_timeout=0.25,
+            execution_timeout=0.25,
+            clock=lambda: elapsed,
+            sleep=lambda _interval: pytest.fail("must reject late evidence without sleeping"),
+        )
+
+
+def _assert_windows_uninstall_phase_timing(receipt: dict[str, object]) -> None:
+    timing = receipt["timing_ms"]
+    assert isinstance(timing, dict)
+    assert set(timing) == {"caller_wait", "removal", "helper_before_receipt"}
+    assert all(type(value) is int and value >= 0 for value in timing.values())
+    assert timing["helper_before_receipt"] >= timing["caller_wait"]
+    assert timing["helper_before_receipt"] >= timing["removal"]
 
 
 def test_bundled_dashboard_contains_direct_core_mobile_boundary() -> None:
@@ -665,6 +837,12 @@ def test_windows_uninstall_retries_self_removal_after_bootloader_exits(
     assert "Write-AtcRemovalMarker 'entry'" in script
     assert "Write-AtcRemovalMarker 'terminal'" in script
     assert "Write-AtcRemovalMarker 'exit'" in script
+    assert "$atcHelperTimer=[System.Diagnostics.Stopwatch]::StartNew()" in script
+    assert "$atcResult.timing_ms.caller_wait=" in script
+    assert "$atcResult.timing_ms.removal=" in script
+    assert script.index("$atcResult.timing_ms.helper_before_receipt=") < script.index(
+        "Write-AtcRemovalResult;"
+    )
     assert (
         f"for($atcAttempt=0;$atcAttempt -lt {WINDOWS_INSTALL_REMOVAL_ATTEMPTS};$atcAttempt++){{"
     ) in script
@@ -787,6 +965,7 @@ def test_windows_uninstall_helper_executes_from_short_lived_python_child() -> No
             "import os;"
             "_schedule_windows_install_removal(Path(os.environ['ATC_INSTALL_DIR']))"
         )
+        launched_at = time.monotonic()
         completed = subprocess.run(
             [sys.executable, "-c", child_code],
             cwd=install_dir,
@@ -794,14 +973,16 @@ def test_windows_uninstall_helper_executes_from_short_lived_python_child() -> No
             capture_output=True,
             text=True,
             check=False,
+            timeout=WINDOWS_UNINSTALL_START_OBSERVATION_SECONDS,
         )
         assert completed.returncode == 0, completed.stderr
 
-        deadline = time.monotonic() + WINDOWS_INSTALL_REMOVAL_TIMEOUT_SECONDS + 5.0
         _wait_for_windows_uninstall_terminal(
             diagnostics_path,
             lifecycle_path,
-            deadline=deadline,
+            launched_at=launched_at,
+            start_timeout=WINDOWS_UNINSTALL_START_OBSERVATION_SECONDS,
+            execution_timeout=WINDOWS_INSTALL_REMOVAL_TIMEOUT_SECONDS + 5.0,
         )
         assert not install_dir.exists(), "terminal completion reported before target removal"
         receipt_bytes = diagnostics_path.read_bytes()
@@ -815,6 +996,7 @@ def test_windows_uninstall_helper_executes_from_short_lived_python_child() -> No
         assert receipt["caller_wait"] in {"completed", "not_required"}
         assert receipt["removal"] in {"removed", "already_absent"}
         assert receipt["error_code"] == "none"
+        _assert_windows_uninstall_phase_timing(receipt)
         assert 1 <= receipt["attempt_count"] <= WINDOWS_INSTALL_REMOVAL_ATTEMPTS
         for phase in ("launch_requested", "launch_returned", "entry", "terminal", "exit"):
             assert lifecycle_path.with_name(f"{lifecycle_path.name}.{phase}").read_bytes() == b""
@@ -831,6 +1013,7 @@ def test_windows_uninstall_helper_executes_from_short_lived_python_child() -> No
                 "entry",
                 "terminal",
                 "exit",
+                "observation.json",
             ):
                 lifecycle_path.with_name(f"{lifecycle_path.name}.{phase}").unlink(missing_ok=True)
         else:
@@ -902,6 +1085,7 @@ def test_windows_uninstall_helper_writes_bounded_failure_receipt_for_locked_targ
             "desktop.WINDOWS_INSTALL_REMOVAL_ATTEMPTS=1;"
             "desktop._schedule_windows_install_removal(Path(os.environ['ATC_INSTALL_DIR']))"
         )
+        launched_at = time.monotonic()
         completed = subprocess.run(
             [sys.executable, "-c", child_code],
             cwd=install_dir,
@@ -909,14 +1093,16 @@ def test_windows_uninstall_helper_writes_bounded_failure_receipt_for_locked_targ
             capture_output=True,
             text=True,
             check=False,
+            timeout=WINDOWS_UNINSTALL_START_OBSERVATION_SECONDS,
         )
         assert completed.returncode == 0, completed.stderr
 
-        deadline = time.monotonic() + 5.0
         _wait_for_windows_uninstall_terminal(
             diagnostics_path,
             lifecycle_path,
-            deadline=deadline,
+            launched_at=launched_at,
+            start_timeout=WINDOWS_UNINSTALL_START_OBSERVATION_SECONDS,
+            execution_timeout=5.0,
         )
         receipt_bytes = diagnostics_path.read_bytes()
         assert receipt_bytes.startswith(b"{")
@@ -931,7 +1117,9 @@ def test_windows_uninstall_helper_writes_bounded_failure_receipt_for_locked_targ
             "removal": "present",
             "attempt_count": 1,
             "error_code": "remove_failed",
+            "timing_ms": receipt["timing_ms"],
         }
+        _assert_windows_uninstall_phase_timing(receipt)
         assert receipt["caller_process"] in {"captured", "not_found"}
         assert receipt["caller_wait"] in {"completed", "not_required"}
         assert install_dir.exists()
@@ -952,6 +1140,7 @@ def test_windows_uninstall_helper_writes_bounded_failure_receipt_for_locked_targ
                 "entry",
                 "terminal",
                 "exit",
+                "observation.json",
             ):
                 lifecycle_path.with_name(f"{lifecycle_path.name}.{phase}").unlink(missing_ok=True)
         else:

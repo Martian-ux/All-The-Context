@@ -1,5 +1,66 @@
 # Project status
 
+## 2026-12-10 — PR137 dependency and CI timing contracts
+
+The filelock runtime floor is `>=4.3.0,<5` and the lock selects 4.3.0, the
+minimum candidate covering the captured advisory set. Only its package record
+and the project's matching requirement change; every other dependency record
+is preserved. Floor/lock regression checks do not constitute security acceptance:
+fresh pinned frozen-lock audits remain native and hosted requirements.
+
+Forwarding capacity, cancellation, expiry and rate-window regressions now
+control wall time at the actual broker boundary. Two pending requests must
+reject a third before expiry; advancing past the short TTL must free capacity
+for queued and claimed requests. Product TTL, encryption, privacy and cleanup
+remain unchanged.
+
+Windows uninstall qualification separates bounded launch/start observation
+from execution observation. Start, including the short-lived Python caller,
+has a 35-second cap; observing helper entry starts the existing 35-second
+success or five-second one-attempt failure window. The helper still uses
+300 removal attempts at 100 ms intervals and must publish its receipt and
+terminal marker. Complete target removal, real locked-target failure, detached
+launch and successful-test artifact cleanup retain their existing assertions.
+Late or missing evidence fails even if both files eventually appear.
+
+Content-free observer snapshots and numeric helper durations distinguish start
+observation, caller wait, removal and pre-receipt execution. Failed observations
+retain these alongside the existing lifecycle artifacts. These are bounded
+observation contracts and instrumentation for the next hosted qualification,
+not proof of a scheduler or filesystem fix. The old hosted artifact establishes
+eventual success only; its missed-deadline cause remains unknown. Native Windows
+execution, independent review, full checks, audit, wheel and fresh exact-source
+hosted qualification remain separate gates. The accepted recovery implementation
+and its predecessor-schema/WAL/post-backup-edit regressions are unchanged.
+
+## 2026-12-10 — recovery preserves the prior schema and durable state
+
+Version-matched recovery keeps the cutover preserve and explicit rollback at
+the prior vault's schema and logical state. Historical verification takes a
+SQLite backup into a disposable copy and runs the complete migration, source,
+foreign-key, FTS, integrity-group and retrieval verifier there. The preserve,
+rollback input, staged historical replacement, restored active database and
+emergency compensation checks never run that mutating verifier on their inputs.
+Forward restore and cutover retain their existing migrations and repairs.
+
+Doctor uses a read-only SQLite source connection for this copy verification,
+including committed WAL data, skips a locked vault and does not create a missing
+data directory. Copy reports mark `verified_on_copy: true`, `input_modified: false`,
+FTS `rebuilt_on_copy` and integrity groups `rebuilt_on_copy`; these results do not
+claim that missing or stale derived state was repaired on the real database.
+Normal SQLite lock/shared-memory coordination is distinct from durable vault
+changes. Same-volume staging, atomic replace and active sidecar normalization
+retain their existing ownership.
+
+The regression builds schema 19 forwards from migrations 001–019, checks its
+original purge-tombstone key, and uses original source bytes, revoked-client and
+record permission state, a capture checkpoint and a distinct post-export edit.
+It covers preserve/rollback logical equality, fresh old-schema readers, committed
+WAL input, historical soft-failure compensation, invalid recovery inputs and
+the absence of a prior active vault. These are source/test contracts. The native
+gate owns their execution, existing crash tests and exact-source checks;
+independent review and installed/binary rollback acceptance remain separate.
+
 ## 2026-11-21 — beta.8 source selection and release boundary
 
 The selected source version is `0.1.0-beta.8`; beta.6 remains the current public

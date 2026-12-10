@@ -1,5 +1,75 @@
 # Architecture decisions
 
+## ADR-231: Separate forwarding time and detached uninstall observation phases
+
+Control wall time only in forwarding regression tests, at the real broker's
+time boundary. Verify pending capacity before advancing time, then separately
+verify expiry releases capacity and invalidates old claims. Exercise cancellation,
+rate-window rollover and purge with the existing encrypted SQLite broker. Do not
+change runtime TTLs or hide slow hosts with sleeps.
+
+Detached Windows uninstall has a distinct helper-entry marker before process
+wait/removal, and publishes a receipt before its terminal marker. Qualification
+therefore bounds launch/start separately (35 seconds, reusing the old combined
+success observation cap) and retains the prior execution observation windows
+after entry (35 seconds for success; five for the one-attempt locked failure).
+The Python launch is bounded inside the start phase. These caps are test
+observation budgets; the product's 300 retries and 100 ms interval are unchanged.
+Check elapsed time before accepting evidence, including after filesystem probes:
+eventual publication after either deadline is a failure of that phase.
+
+Keep empty lifecycle markers and add an observer snapshot of numeric elapsed
+times, budgets, phase outcome and file-presence booleans. Add only numeric
+stopwatch durations for caller wait, removal and helper execution before receipt
+publication to the helper receipt. Never include target paths, process details,
+exception text, credentials or personal context. Existing artifact patterns
+capture retained snapshots; successful native tests remove their own snapshots.
+The original hosted artifact lacks phase timing and cannot establish why its
+deadline was missed. This decision supplies phase separation and instrumentation
+for a fresh hosted observation, not a proved causal scheduler repair.
+
+Use the prepared filelock 4.3.0 lock and `>=4.3.0,<5` floor, preserving every
+other dependency package record. Actual pinned frozen-lock audit gates remain
+mandatory; neither candidate metadata nor version guards establish security
+acceptance. Preserve the accepted historical rollback implementation and all
+existing native, independent-review, hosted and release boundaries.
+
+## ADR-230: Verify historical recovery vaults on disposable SQLite copies
+
+The full recovery verifier is a forward preparation operation: it migrates the
+database and rebuilds FTS and integrity groups. Running it directly on a cutover
+preserve or a rollback replacement changes the schema promised to the prior
+version. Historical integrity checks therefore use SQLite backup to snapshot
+the complete committed state and run the same verifier only on that disposable
+copy. No reverse migration, stale export fallback or reduced verifier is used.
+
+This boundary applies to cutover preserve verification, rollback preflight and
+staging, the displaced-active preserve, rollback postflight and both emergency
+compensation checks. The forward isolated restore, staged cutover and active
+cutover continue to receive the full mutating verifier. Existing copy-before-
+replace, same-volume staging, sidecar normalization and no-prior-vault guards
+remain authoritative.
+
+The historical verifier opens its source with SQLite `mode=ro`, allowing committed
+WAL frames to participate without a writable source connection. `immutable=1`
+would ignore WAL and is unsuitable. A snapshot/read/verification failure remains
+fail-closed. Doctor uses this path without migrating or repairing the input;
+its `verified_on_copy` and `input_modified` fields and `rebuilt_on_copy` results
+explicitly describe copy-only work. A successful report establishes the full
+verifier's result on the copy, not that the original derived indices were repaired.
+SQLite coordination files and the instance-lock probe retain their normal roles.
+
+The regression constructs the supported predecessor by applying the actual
+migrations 001–019 and pre-020 derived/barrier setup, rather than relabeling a
+schema-20 database. Only fixture initialization suppresses migration 020; public
+recovery operations run unpatched. Complete logical fingerprints include schema,
+source bytes, permissions, credential hashes/revocation, checkpoint, history and
+purge barriers. Stopped-writer WAL fixtures retain committed edits outside the
+main file without leaving a connection that blocks Windows replacement. Fresh
+schema-19 SQL readers check the old key and consume the restored state. This is
+source-level compatibility coverage; installed old-binary migration/rollback,
+independent review and native/release acceptance require their own evidence.
+
 ## Public beta.8 source boundary (2026-11-21)
 
 Project public-eligible bytes onto the public base without private ancestry or
