@@ -133,7 +133,11 @@ def test_forwarding_pending_capacity_cancellation_and_decommission_cleanup(
     broker.purge()
     assert broker.status() == {"queued": 0, "claimed": 0}
     with sqlite3.connect(broker.database_path) as connection:
-        for table in ("edge_forward_requests", "edge_forward_rate_events", "edge_forward_core_state"):
+        for table in (
+            "edge_forward_requests",
+            "edge_forward_rate_events",
+            "edge_forward_core_state",
+        ):
             assert connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
 
 
