@@ -1,5 +1,12 @@
 # Project status
 
+## Import progress and status
+
+`CoreStore.update_import_operation` returns the row written by its transaction
+after commit and close. A retry can report progress without opening another
+status reader. Use a fresh status read for subsequent cancellation requests
+or heartbeats. Independent reads can still encounter SQLite contention.
+
 ## Retrieval benchmark comparison
 
 The local comparison CLI requires consistent reports at both 1k and 10k

@@ -2166,7 +2166,15 @@ class CoreStore:
                     operation_id,
                 ),
             )
-        return self.get_import_operation(operation_id)
+            # A separate status read could fail after commit or include a later cancellation.
+            updated = connection.execute(
+                "SELECT * FROM import_operations WHERE id=?",
+                (operation_id,),
+            ).fetchone()
+            if updated is None:
+                raise NotFoundError("import operation not found")
+            snapshot = self._import_operation_out(updated)
+        return snapshot
 
     def touch_import_operation_liveness(
         self,

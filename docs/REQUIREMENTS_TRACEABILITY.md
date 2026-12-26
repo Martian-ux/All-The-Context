@@ -6,6 +6,17 @@ live/private client/provider, and release acceptance remain separate gates.
 Earlier evidence is retained only as historical context and does not become
 evidence for this checkout.
 
+### B-105 import update results
+
+`tests/unit/test_import_operations.py` covers the transaction boundary of
+`CoreStore.update_import_operation` with the `test_import_operation_update_`
+cases. They check stored values, cancellation ordering, rollback on write,
+read or commit failure, atomic completion with its result, and propagation
+of a failure after commit. The preserved-source retry cases check recovery,
+processing and terminal status, source bytes and heartbeat shutdown on
+success, cancellation and a rejected progress write. Independent polling
+remains covered by `test_concurrent_status_polling_during_retry`.
+
 ### 2026-11-21 beta.8 dependency and fixture invariants
 
 These are objective source requirements; native validation, independent review,

@@ -1,5 +1,15 @@
 # Architecture decisions
 
+## Return the import update's own snapshot
+
+A status lookup after commit can fail even though progress persisted, or
+include a cancellation that arrived later. Select and convert the stored row
+on the writer connection after the update so the result includes merged
+values and trigger effects. A missing row or failed read aborts the write.
+Return only after the transaction exits and the connection closes. Commit
+and cleanup errors propagate even if a cleanup error follows a durable commit.
+Keep the existing NORMAL and FULL durability rules and separate status reads.
+
 ## Require full coverage for retrieval benchmark CLI success
 
 An overlap can omit the 10k latency gate. Keep the common-profile helper for
