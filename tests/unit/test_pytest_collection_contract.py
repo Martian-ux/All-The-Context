@@ -171,35 +171,39 @@ def test_shard_union_rejects_missing_duplicate_and_empty_results() -> None:
         checker.verify_complete_disjoint_union(complete, (Counter(), complete.copy()))
 
 
-@pytest.mark.parametrize("result", ["failure", "cancelled", "skipped", ""])
-def test_required_windows_check_rejects_unsuccessful_or_missing_shards(result: str) -> None:
+@pytest.mark.parametrize("result", ["success", "failure", "cancelled", "skipped", ""])
+def test_required_windows_check_propagates_shard_result_with_valid_plan(
+    result: str, capsys: pytest.CaptureFixture[str]
+) -> None:
     checker = _load_collection_script()
 
-    assert checker.require_successful_shards(result) == 1
-
-
-def test_required_windows_check_requires_valid_canonical_plan() -> None:
-    checker = _load_collection_script()
-    digest = "a" * 64
-    shard_zero = '["tests/unit/test_a.py"]'
-    shard_one = '["tests/unit/test_b.py"]'
-
-    assert (
-        checker.require_successful_shards(
-            "success",
-            plan_result="success",
-            complete_digest=digest,
-            shard_targets_json=(shard_zero, shard_one),
-        )
-        == 0
+    status = checker.require_successful_shards(
+        result,
+        plan_result="success",
+        complete_digest="a" * 64,
+        shard_targets_json=('["tests/unit/test_a.py"]', '["tests/unit/test_b.py"]'),
     )
+
+    if result == "success":
+        assert status == 0
+    else:
+        assert status == 1
+        assert capsys.readouterr().err.strip() == (
+            f"Windows pytest shards did not succeed: {result or 'missing'}"
+        )
+
+
+def test_required_windows_check_rejects_missing_failed_or_overlapping_plan() -> None:
+    checker = _load_collection_script()
+    shard_zero = '["tests/unit/test_a.py"]'
+
     assert checker.require_successful_shards("success") == 1
     assert checker.require_successful_shards("success", plan_result="failure") == 1
     assert (
         checker.require_successful_shards(
             "success",
             plan_result="success",
-            complete_digest=digest,
+            complete_digest="a" * 64,
             shard_targets_json=(shard_zero, shard_zero),
         )
         == 1

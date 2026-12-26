@@ -735,7 +735,7 @@ def evaluate_actions(
                         or event["observation_id"] not in ids
                     ):
                         failures.add("missing_or_inexact_atc_provenance")
-            elif isinstance(provenance, dict) and provenance.get(key):
+            elif isinstance(provenance, dict) and key in provenance:
                 failures.add("unsupported_provenance")
         if action.get("rows") != rules["rows"]:
             failures.add("incorrect_artifact_calculation")

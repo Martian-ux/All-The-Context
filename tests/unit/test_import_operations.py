@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -23,6 +23,8 @@ from allthecontext.import_boundary import (
     PROGRESS_HEARTBEAT_SECONDS,
     ImportCancelledError,
     ImportCancelRegistry,
+    ImportPhase,
+    ImportProgressTracker,
 )
 from allthecontext.import_operations import ImportOperationService
 from allthecontext.importers import ArchiveImportService
@@ -3143,3 +3145,291 @@ def test_concurrent_status_polling_during_retry(
     assert retried["status"] == "complete"
     assert "failed" in seen_status
     assert "processing" in seen_status
+
+
+def test_import_operation_update_returns_stored_progress_without_observer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    core, ops = _ops(tmp_path)
+    store = core.store
+    operation_id = ops.start_operation(declared_byte_size=10)["operation_id"]
+    store.update_import_operation(
+        operation_id, status="uploading", phase="uploading", bytes_received=9, bytes_committed=7
+    )
+    store.request_import_operation_cancel(operation_id)
+    with store.transaction() as connection:
+        connection.execute(
+            "CREATE TRIGGER stamp_progress AFTER UPDATE OF phase ON import_operations "
+            "BEGIN UPDATE import_operations SET filename='stored.bin' WHERE id=NEW.id; END"
+        )
+
+    def unexpected_reader() -> None:
+        pytest.fail("progress update opened a status observer")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_connect_import_operation_reader", unexpected_reader)
+        snapshot = store.update_import_operation(
+            operation_id, status="processing", phase="staging", bytes_received=4, bytes_committed=3
+        )
+    assert snapshot == ops.get_operation(operation_id)
+    assert snapshot["filename"] == "stored.bin"
+    assert snapshot["phase"] == "staging"
+    assert snapshot["cancel_requested"] is True
+    assert (snapshot["bytes_received"], snapshot["bytes_committed"]) == (9, 7)
+
+
+@contextmanager
+def _paused_operation_worker(
+    work: Callable[[], None], reached: threading.Event, resume: threading.Event
+) -> Iterator[None]:
+    failures: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            work()
+        except BaseException as error:
+            failures.append(error)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        _wait_for_test_worker_boundary(
+            reached, thread, failures, message="operation did not reach the observation point"
+        )
+        yield
+    finally:
+        resume.set()
+        _join_test_worker(thread, message="operation worker did not stop")
+    if failures:
+        raise failures[0]
+
+
+def test_import_operation_update_excludes_later_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    core, ops = _ops(tmp_path)
+    store = core.store
+    operation_id = ops.start_operation(declared_byte_size=10)["operation_id"]
+    transaction = store._import_operation_update_transaction
+    committed = threading.Event()
+    deliver = threading.Event()
+    snapshot: dict[str, object] = {}
+
+    @contextmanager
+    def pause_after_close(*, normal_durability: bool) -> Iterator[sqlite3.Connection]:
+        with transaction(normal_durability=normal_durability) as connection:
+            yield connection
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            connection.execute("SELECT 1")
+        committed.set()
+        assert deliver.wait(timeout=_TEST_WORKER_COORDINATION_SECONDS)
+
+    def update() -> None:
+        snapshot.update(
+            store.update_import_operation(operation_id, status="uploading", phase="uploading")
+        )
+
+    monkeypatch.setattr(store, "_import_operation_update_transaction", pause_after_close)
+    with _paused_operation_worker(update, committed, deliver):
+        earlier = ops.get_operation(operation_id)
+        assert earlier["status"] == "uploading"
+        assert earlier["cancel_requested"] is False
+        assert store.request_import_operation_cancel(operation_id)["cancel_requested"] is True
+    assert snapshot == earlier
+    assert ops.get_operation(operation_id)["cancel_requested"] is True
+
+
+@pytest.mark.parametrize(
+    ("trigger_body", "error", "message"),
+    [
+        ("SELECT RAISE(FAIL, 'write rejected')", sqlite3.IntegrityError, "write rejected"),
+        ("DELETE FROM import_operations WHERE id=NEW.id", NotFoundError, "operation not found"),
+    ],
+)
+def test_import_operation_update_trigger_failure_rolls_back(
+    tmp_path: Path, trigger_body: str, error: type[Exception], message: str
+) -> None:
+    core, ops = _ops(tmp_path)
+    before = ops.start_operation(declared_byte_size=1)
+    operation_id = before["operation_id"]
+    with core.store.transaction() as connection:
+        connection.execute(
+            "CREATE TRIGGER disrupt_update AFTER UPDATE ON import_operations "
+            f"BEGIN {trigger_body}; END"
+        )
+    with pytest.raises(error, match=message):
+        core.store.update_import_operation(operation_id, status="uploading")
+    assert ops.get_operation(operation_id) == before
+
+
+def test_import_operation_update_interrupted_read_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    core, ops = _ops(tmp_path)
+    before = ops.start_operation(declared_byte_size=1)
+    operation_id = before["operation_id"]
+    transaction = core.store._import_operation_update_transaction
+    statements: list[str] = []
+
+    @contextmanager
+    def interrupt_readback(*, normal_durability: bool) -> Iterator[sqlite3.Connection]:
+        with transaction(normal_durability=normal_durability) as connection:
+            # Interrupt SQLite's SELECT only after the real UPDATE has executed.
+            connection.set_trace_callback(lambda sql: statements.append(sql.split()[0].upper()))
+            connection.set_progress_handler(
+                lambda: int(statements[-1:] == ["SELECT"] and "UPDATE" in statements), 1
+            )
+            yield connection
+
+    monkeypatch.setattr(core.store, "_import_operation_update_transaction", interrupt_readback)
+    with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+        core.store.update_import_operation(operation_id, status="uploading")
+    assert ops.get_operation(operation_id) == before
+
+
+@pytest.mark.parametrize("fail_commit", [False, True])
+def test_import_operation_update_completion_is_atomic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_commit: bool
+) -> None:
+    core, ops = _ops(tmp_path)
+    store = core.store
+    operation_id = ops.start_operation(declared_byte_size=1)["operation_id"]
+    before = store.update_import_operation(operation_id, status="processing", phase="publishing")
+    result = {"source": {"id": "fictional"}}
+    transaction = store._import_operation_update_transaction
+
+    @contextmanager
+    def observe_completion(*, normal_durability: bool) -> Iterator[sqlite3.Connection]:
+        with transaction(normal_durability=normal_durability) as connection:
+            assert not normal_durability
+            if fail_commit:
+                connection.execute("PRAGMA defer_foreign_keys=ON")
+                connection.execute(
+                    "UPDATE import_operations SET vault_id='missing' WHERE id=?", (operation_id,)
+                )
+            yield connection
+            row = connection.execute(
+                "SELECT status,result_json FROM import_operations WHERE id=?", (operation_id,)
+            ).fetchone()
+            assert row["status"] == "complete" and json.loads(row["result_json"]) == result
+            assert ops.get_operation(operation_id) == before
+
+    def complete() -> dict[str, object]:
+        return store.update_import_operation(
+            operation_id, status="complete", phase="complete", completed=True, result=result
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_import_operation_update_transaction", observe_completion)
+        if fail_commit:
+            with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+                complete()
+            assert ops.get_operation(operation_id) == before
+            return
+        completed = complete()
+    assert completed["status"] == "complete"
+    assert completed["completed_at"] is not None
+    assert completed["result"] == result
+    with pytest.raises(InvalidStateError, match="already complete"):
+        store.update_import_operation(operation_id, status="processing")
+    assert ops.get_operation(operation_id) == completed
+
+
+def test_import_operation_update_propagates_post_commit_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    core, ops = _ops(tmp_path)
+    operation_id = ops.start_operation(declared_byte_size=1)["operation_id"]
+    transaction = core.store._import_operation_update_transaction
+    fault = sqlite3.OperationalError("injected exit failure after commit")
+
+    @contextmanager
+    def fail_on_exit(*, normal_durability: bool) -> Iterator[sqlite3.Connection]:
+        with transaction(normal_durability=normal_durability) as connection:
+            yield connection
+        raise fault
+
+    monkeypatch.setattr(core.store, "_import_operation_update_transaction", fail_on_exit)
+    with pytest.raises(sqlite3.OperationalError) as raised:
+        core.store.update_import_operation(operation_id, status="uploading", bytes_received=1)
+    assert raised.value is fault
+    assert ops.get_operation(operation_id)["bytes_received"] == 1
+
+
+@pytest.mark.parametrize("outcome", ["complete", "cancelled", "failed"])
+def test_import_operation_update_during_preserved_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    payload = b'{"kind":"fact","content":"Fictional retry checkpoint"}\n'
+    with CoreService.in_directory(tmp_path) as initial:
+        upload = initial.import_operations
+        operation_id = upload.start_operation(
+            declared_byte_size=len(payload), filename="retry.jsonl"
+        )["operation_id"]
+        staged = upload.accept_upload(
+            operation_id, io.BytesIO(payload), expected_size=len(payload), process_after=False
+        )
+        source_id = staged["source_id"]
+        assert staged["status"] == "processing" and source_id
+
+    verifying = threading.Event()
+    resume = threading.Event()
+    heartbeats: list[threading.Thread] = []
+    set_phase = ImportProgressTracker.set_phase
+
+    def pause_before_publication(
+        tracker: ImportProgressTracker, phase: ImportPhase, *, message: str = "", force: bool = True
+    ) -> None:
+        set_phase(tracker, phase, message=message, force=force)
+        if phase == "verifying":
+            heartbeat = tracker._heartbeat_thread
+            assert heartbeat is not None and heartbeat.is_alive()
+            heartbeats.append(heartbeat)
+            verifying.set()
+            assert resume.wait(timeout=_TEST_WORKER_COORDINATION_SECONDS)
+
+    monkeypatch.setattr(ImportProgressTracker, "set_phase", pause_before_publication)
+    with CoreService.in_directory(tmp_path) as restarted:
+        ops = restarted.import_operations
+        recovered = ops.get_operation(operation_id)
+        assert recovered["error_message"] == "import_interrupted_process_restart"
+        assert recovered["status"] == "failed" and recovered["source_id"] == source_id
+        if outcome == "failed":
+            with restarted.store.transaction() as connection:
+                connection.execute(
+                    "CREATE TRIGGER reject_progress BEFORE UPDATE ON import_operations "
+                    "WHEN NEW.phase='publishing' BEGIN SELECT RAISE(ABORT, 'progress fault'); END"
+                )
+
+        def retry() -> None:
+            if outcome == "failed":
+                with pytest.raises(sqlite3.IntegrityError, match="progress fault"):
+                    ops.retry_operation(operation_id)
+            elif outcome == "cancelled":
+                with pytest.raises(ImportCancelledError):
+                    ops.retry_operation(operation_id)
+            else:
+                assert ops.retry_operation(operation_id)["status"] == "complete"
+
+        with _paused_operation_worker(retry, verifying, resume):
+            active = ops.get_operation(operation_id)
+            assert active["status"] == "processing" and active["phase"] == "verifying"
+            assert active["result"] is None and active["completed_at"] is None
+            if outcome == "cancelled":
+                assert ops.cancel_operation(operation_id)["worker_registered"] is True
+
+        assert heartbeats and all(not thread.is_alive() for thread in heartbeats)
+        assert ops.activity_snapshot()["count"] == 0
+        terminal = ops.get_operation(operation_id)
+        assert terminal["status"] == outcome and terminal["completed_at"] is not None
+        assert terminal["source_id"] == source_id
+        assert terminal["bytes_committed"] == len(payload)
+        assert restarted.store.get_source_content(source_id) == payload
+        assert restarted.store.get_source(source_id, duplicate=True).import_status == outcome
+        if outcome == "complete":
+            assert terminal["result"]["source"]["id"] == source_id
+            assert terminal["result"]["source"]["import_status"] == "complete"
+        else:
+            assert terminal["result"] is None
+        if outcome == "cancelled":
+            assert terminal["progress"]["cancel_acknowledged"] is True

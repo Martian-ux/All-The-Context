@@ -1,5 +1,26 @@
 # Architecture decisions
 
+## Return the import update's own snapshot
+
+A status lookup after commit can fail even though progress persisted, or
+include a cancellation that arrived later. Select and convert the stored row
+on the writer connection after the update so the result includes merged
+values and trigger effects. A missing row or failed read aborts the write.
+Return only after the transaction exits and the connection closes. Commit
+and cleanup errors propagate even if a cleanup error follows a durable commit.
+Keep the existing NORMAL and FULL durability rules and separate status reads.
+
+## Require full coverage for retrieval benchmark CLI success
+
+An overlap can omit the 10k latency gate. Keep the common-profile helper for
+diagnostics and require both normal sizes in the CLI, even with a custom
+baseline. Validate both reports against the frozen fixture and reuse the
+query scorer so copied summaries cannot contradict the reported rankings.
+Reject any latency or mutation summary with p50 above p95. Use decimal
+factors for MRR and warm p95 so binary rounding cannot turn equality into
+a failure. Timing remains reported evidence. This decision leaves ranking
+and the separate Retrieval V3 gates unchanged.
+
 ## Public beta.8 source boundary (2026-11-21)
 
 Project public-eligible bytes onto the public base without private ancestry or
@@ -6101,6 +6122,14 @@ its `total` is the exact number of records that can be returned for the request.
 does not define the catalog API's total. Search audits still record only the
 returned authorized page IDs and the existing safe aggregate metadata; no
 unauthorized IDs or raw query/context text are added.
+
+Both lexical paths reduce SQLite statement executions by staging the sorted,
+deduplicated IDs in multi-row inserts. Each ID uses one bound parameter.
+The batch size is the smaller of 128 and the connection's variable limit.
+An empty set skips staging, and a zero limit fails explicitly for a nonempty
+batch. Cleanup covers staging itself because a later binding error can leave
+earlier batches in the temporary table. Dropping the request's tables keeps
+the next search on that connection independent of the previous authorization.
 
 ## ADR-099: Task-local provider instructions remain inert
 

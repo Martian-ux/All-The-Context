@@ -14,6 +14,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
+from itertools import batched
 
 from .content_evidence import CURATED_CONTENT_ALIASES, project_content_evidence
 
@@ -34,6 +35,7 @@ MAX_PREFIX_TOKENS = 4
 BM25_COLUMN_WEIGHTS = (0.0, 8.0, 2.0, 4.0, 1.0)
 
 _ELIGIBLE_TABLE = "lexical_v3_eligible"
+_ELIGIBLE_BATCH_SIZE = 128
 _MATCHED_TABLE = "lexical_v3_matched"
 _CANDIDATE_FTS_TABLE = "lexical_v3_candidates_fts"
 _IDENTIFIER_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
@@ -460,18 +462,22 @@ class LexicalV3:
     def _create_candidate_scope(
         self, connection: sqlite3.Connection, candidates: Sequence[str]
     ) -> None:
+        variable_limit = connection.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+        if variable_limit < 1:
+            raise sqlite3.OperationalError("SQLite variable limit must allow at least one ID")
+        eligible = _quoted_identifier(_ELIGIBLE_TABLE)
         connection.execute(
-            f"CREATE TEMP TABLE {_quoted_identifier(_ELIGIBLE_TABLE)} "
-            "(record_id TEXT PRIMARY KEY) WITHOUT ROWID"
+            f"CREATE TEMP TABLE {eligible} (record_id TEXT PRIMARY KEY) WITHOUT ROWID"
         )
         connection.execute(
             f"CREATE TEMP TABLE {_quoted_identifier(_MATCHED_TABLE)} "
             "(record_id TEXT PRIMARY KEY) WITHOUT ROWID"
         )
-        connection.executemany(
-            f"INSERT INTO temp.{_quoted_identifier(_ELIGIBLE_TABLE)}(record_id) VALUES (?)",
-            ((record_id,) for record_id in candidates),
-        )
+        for batch in batched(candidates, min(_ELIGIBLE_BATCH_SIZE, variable_limit)):
+            placeholders = ",".join(["(?)"] * len(batch))
+            connection.execute(
+                f"INSERT INTO temp.{eligible}(record_id) VALUES {placeholders}", batch
+            )
         connection.execute(
             f"CREATE VIRTUAL TABLE temp.{_quoted_identifier(_CANDIDATE_FTS_TABLE)} "
             "USING fts5(record_id UNINDEXED, content, kind, tags, scopes, "

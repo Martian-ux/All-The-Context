@@ -1,4 +1,4 @@
-"""Deterministic Retrieval V1 benchmark and V2 acceptance-gate comparator."""
+"""Benchmark Retrieval V3 on the frozen V1 corpus and compare retrieval reports."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterable, Sequence
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any
 
@@ -27,8 +28,17 @@ NORMAL_PROFILES = (1_000, 10_000)
 OPT_IN_PROFILE = 50_000
 
 
-def _load_json(path: Path) -> dict[str, Any]:
-    loaded: Any = json.loads(path.read_text(encoding="utf-8"))
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON object key")
+    return result
+
+
+def _load_json(path: Path, *, parse_float: type[float] | type[Decimal] = float) -> dict[str, Any]:
+    loaded: Any = json.loads(
+        path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object, parse_float=parse_float
+    )
     if not isinstance(loaded, dict):
         raise ValueError(f"expected a JSON object in {path}")
     return loaded
@@ -80,11 +90,15 @@ def _record_tuple(vault_id: str, record: dict[str, Any], ordinal: int) -> tuple[
     )
 
 
+def _synthetic_id(ordinal: int) -> str:
+    return f"scale-{ordinal:06d}"
+
+
 def _synthetic_record(ordinal: int) -> dict[str, Any]:
     group = ordinal % 101
     checksum = (ordinal * 2_654_435_761) % 1_000_003
     return {
-        "id": f"scale-{ordinal:06d}",
+        "id": _synthetic_id(ordinal),
         "kind": "synthetic_fact",
         "content": (
             f"Synthetic fixture {ordinal:06d} for project P{group:03d}; "
@@ -273,7 +287,7 @@ def run(profiles: Sequence[int]) -> dict[str, Any]:
         measured = [run_profile(profile, directory, fixture) for profile in profiles]
     return {
         "schema_version": 1,
-        "engine": "retrieval_v2_lexical_rrf",
+        "engine": "retrieval_v3_lexical",
         "fixture_sha256": fixture_hash,
         "environment": {
             "python": platform.python_version(),
@@ -285,7 +299,115 @@ def run(profiles: Sequence[int]) -> dict[str, Any]:
     }
 
 
+def _check_queries(rows: Any, fixture: dict[str, Any], size: int) -> None:
+    remaining = {query["id"]: query for query in fixture["queries"]}
+    if not isinstance(rows, list) or len(rows) != len(remaining):
+        raise ValueError("expected one row per frozen query")
+    records = {record["id"] for record in fixture["records"]}
+    records.update(_synthetic_id(i) for i in range(size - len(records)))
+    for row in rows:
+        key = row.get("id") if isinstance(row, dict) else None
+        if not isinstance(key, str) or key not in remaining:
+            raise ValueError("unknown or duplicate query id")
+        query = remaining.pop(key)
+        gold = row.get("gold")
+        if row.get("category") != query["category"] or gold != query["gold"]:
+            raise ValueError(f"{key}: category or gold differs from fixture")
+        if any(type(grade) is not int for grade in gold.values()):
+            raise ValueError(f"{key}: expected integer gold grades")
+        forbidden = row.get("forbidden")
+        if (
+            not isinstance(forbidden, list)
+            or not all(isinstance(item, str) for item in forbidden)
+            or sorted(forbidden) != sorted(query.get("forbidden", []))
+        ):
+            raise ValueError(f"{key}: forbidden IDs differ from fixture")
+        ids = row.get("ids")
+        if (
+            not isinstance(ids, list)
+            or len(ids) > 5
+            or not all(isinstance(item, str) and item in records for item in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            raise ValueError(f"{key}: expected at most five distinct IDs from this profile")
+
+
+def _measurement(value: Any, name: str) -> int | float | Decimal:
+    if type(value) not in (int, float, Decimal) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"expected finite nonnegative {name}")
+    return value
+
+
+def _check_metrics(metrics: Any, rows: list[dict[str, Any]]) -> None:
+    if not isinstance(metrics, dict):
+        raise ValueError("expected metrics object")
+    for name, expected in _query_metrics(rows).items():
+        actual = _measurement(metrics.get(name), name)
+        if type(expected) is int and type(actual) is not int:
+            raise ValueError(f"expected integer {name}")
+        if Decimal(str(actual)) != Decimal(str(expected)):
+            raise ValueError(f"{name} inconsistent with query results")
+    for name in ("temporal_precision_at_5", "context_coverage", "context_redundancy"):
+        if _measurement(metrics.get(name), name) > 1:
+            raise ValueError(f"{name} must be at most 1")
+    size = metrics.get("index_size_bytes")
+    if type(size) is not int or size < 0:
+        raise ValueError("expected nonnegative integer index_size_bytes")
+    for name in ("initial_indexing_seconds", "initial_indexing_records_per_second"):
+        _measurement(metrics.get(name), name)
+    for name in ("cold_latency", "warm_latency", "mutation_indexing"):
+        timing = metrics.get(name)
+        if not isinstance(timing, dict):
+            raise ValueError(f"expected {name} object")
+        p50 = _measurement(timing.get("p50_ms"), f"{name}.p50_ms")
+        p95 = _measurement(timing.get("p95_ms"), f"{name}.p95_ms")
+        if p50 > p95:
+            raise ValueError(f"{name}.p50_ms must not exceed p95_ms")
+
+
+def _check_report(report: dict[str, Any], fixture: dict[str, Any], digest: str) -> None:
+    version = report.get("schema_version")
+    if type(version) is not int or version != 1:
+        raise ValueError("expected schema_version 1")
+    if report.get("fixture_sha256") != digest:
+        raise ValueError("fixture_sha256 does not match the frozen fixture")
+    environment = report.get("environment")
+    if not isinstance(environment, dict):
+        raise ValueError("expected environment object")
+    metadata = [report.get("engine")]
+    metadata.extend(environment.get(key) for key in ("python", "platform", "sqlite"))
+    if not all(isinstance(value, str) and value.strip() for value in metadata):
+        raise ValueError("expected engine and environment names and versions")
+    _measurement(report.get("runtime_seconds"), "runtime_seconds")
+    profiles = report.get("profiles")
+    if not isinstance(profiles, dict) or not profiles:
+        raise ValueError("expected nonempty profiles object")
+    for key, profile in profiles.items():
+        size = profile.get("record_count") if isinstance(profile, dict) else None
+        if (
+            type(size) is not int
+            or not len(fixture["records"]) <= size <= OPT_IN_PROFILE
+            or key != str(size)
+        ):
+            raise ValueError("expected canonical profile key matching a supported record_count")
+        try:
+            _check_queries(profile.get("queries"), fixture, size)
+            _check_metrics(profile.get("metrics"), profile["queries"])
+        except ValueError as error:
+            raise ValueError(f"[{key}] {error}") from error
+
+
+def _scaled_limit(baseline: int | float | Decimal, factor: str) -> Decimal:
+    # Keep inclusive limits exact for JSON decimals and direct callers with floats.
+    value = Decimal(str(baseline))
+    multiplier = Decimal(factor)
+    with localcontext() as context:
+        context.prec = len(value.as_tuple().digits) + len(multiplier.as_tuple().digits)
+        return value * multiplier
+
+
 def compare(candidate: dict[str, Any], baseline: dict[str, Any]) -> tuple[bool, list[str]]:
+    """Evaluate common profiles only. The CLI validates evidence and requires full coverage."""
     messages: list[str] = []
     passed = True
     common = sorted(set(candidate["profiles"]) & set(baseline["profiles"]), key=int)
@@ -294,6 +416,7 @@ def compare(candidate: dict[str, Any], baseline: dict[str, Any]) -> tuple[bool, 
     for profile in common:
         current = candidate["profiles"][profile]["metrics"]
         previous = baseline["profiles"][profile]["metrics"]
+        minimum_mrr = _scaled_limit(previous["mrr"], "1.10")
         gates = [
             (
                 current["unauthorized_result_count"] == 0,
@@ -306,23 +429,25 @@ def compare(candidate: dict[str, Any], baseline: dict[str, Any]) -> tuple[bool, 
                 current["exact_recall_at_5"],
             ),
             (
-                current["mrr"] >= previous["mrr"] * 1.10,
-                "overall MRR at least 10% better",
+                Decimal(str(current["mrr"])) >= minimum_mrr,
+                f"overall MRR at least 10% better (>= {minimum_mrr})",
                 current["mrr"],
             ),
             (
-                current["multi_term_empty_rate"] <= previous["multi_term_empty_rate"] * 0.50,
+                current["multi_term_empty_rate"] <= previous["multi_term_empty_rate"] / 2,
                 "multi-term empty rate at least 50% lower",
                 current["multi_term_empty_rate"],
             ),
         ]
         if int(profile) == 10_000:
-            limit = max(150.0, previous["warm_latency"]["p95_ms"] * 1.25)
+            baseline_p95 = previous["warm_latency"]["p95_ms"]
+            limit = max(Decimal("150.000"), _scaled_limit(baseline_p95, "1.25"))
+            p95 = current["warm_latency"]["p95_ms"]
             gates.append(
                 (
-                    current["warm_latency"]["p95_ms"] <= limit,
-                    f"10k warm p95 <= {limit:.3f} ms",
-                    current["warm_latency"]["p95_ms"],
+                    Decimal(str(p95)) <= limit,
+                    f"10k warm p95 <= {limit} ms",
+                    p95,
                 )
             )
         for ok, label, value in gates:
@@ -345,11 +470,11 @@ def _profiles(values: Iterable[int], include_50k: bool) -> tuple[int, ...]:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
-    run_parser = subparsers.add_parser("run", help="run the frozen V1 benchmark")
+    run_parser = subparsers.add_parser("run", help="run Retrieval V3 on the frozen V1 corpus")
     run_parser.add_argument("--profiles", type=int, nargs="*", default=[])
     run_parser.add_argument("--include-50k", action="store_true")
     run_parser.add_argument("--output", type=Path)
-    compare_parser = subparsers.add_parser("compare", help="evaluate V2 acceptance gates")
+    compare_parser = subparsers.add_parser("compare", help="compare with V1 or a custom baseline")
     compare_parser.add_argument("candidate", type=Path)
     compare_parser.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE)
     arguments = parser.parse_args(argv)
@@ -367,12 +492,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             print(rendered, end="")
         return 0
-    candidate = _load_json(arguments.candidate)
-    baseline = _load_json(arguments.baseline)
+    source = "fixture"
+    try:
+        fixture = _load_json(FIXTURES)
+        digest = hashlib.sha256(FIXTURES.read_bytes()).hexdigest()
+        source = "candidate"
+        candidate = _load_json(arguments.candidate, parse_float=Decimal)
+        _check_report(candidate, fixture, digest)
+        source = "baseline"
+        baseline = _load_json(arguments.baseline, parse_float=Decimal)
+        _check_report(baseline, fixture, digest)
+    except (OSError, ValueError, OverflowError, RecursionError, InvalidOperation) as error:
+        print(f"FAIL invalid {source}: {error}", file=sys.stderr)
+        return 2
+
+    normal = {str(size) for size in NORMAL_PROFILES}
+    current = candidate["profiles"].keys()
+    reference = baseline["profiles"].keys()
+    common = current & reference
+    missing = normal - common
+    if missing:
+        print(f"Partial diagnostic only: missing common profiles {', '.join(sorted(missing))}")
+    else:
+        print("Retrieval benchmark comparison: complete 1k and 10k coverage")
+    for key in sorted((current | reference) - normal, key=int):
+        status = "compared" if key in common else "skipped (no counterpart)"
+        print(f"Exploratory profile {key}: {status}")
     passed, messages = compare(candidate, baseline)
-    print("Retrieval V2 acceptance gates (V1 baseline comparison)")
     print("\n".join(messages))
-    return 0 if passed else 1
+    return 0 if passed and not missing else 1
 
 
 if __name__ == "__main__":

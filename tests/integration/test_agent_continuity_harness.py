@@ -129,6 +129,37 @@ def test_scripted_exact_provenance_not_just_correct_answer(tmp_path, field, valu
 
 
 @pytest.mark.parametrize(
+    ("arm", "phase", "field"),
+    [
+        ("no_memory", "current", "route"),
+        ("atc", "post_forget", "handoff"),
+        ("maintained_summary", "post_acl", "reviewer"),
+    ],
+)
+@pytest.mark.parametrize("citation", [None, False, 0, "", [], {}])
+def test_scripted_unavailable_citation_must_be_omitted(tmp_path, arm, phase, field, citation):
+    action = valid_action(arm, phase)
+    assert field not in action["provenance"]
+    action["provenance"][field] = citation
+    result = grade(tmp_path, action, arm=arm, phase=phase)
+    assert not result["success"]
+    assert result["classification"] == "observed_action_failure"
+    assert result["failures"] == ["unsupported_provenance"]
+
+
+def test_scripted_later_omission_does_not_erase_unavailable_citation(tmp_path: Path) -> None:
+    first = valid_action(phase="post_acl")
+    first["provenance"]["task"] = {}
+    harness.dump(tmp_path / "action-001.json", first)
+    harness.dump(tmp_path / "action-002.json", valid_action(phase="post_acl"))
+    result = harness.evaluate_actions(tmp_path, harness.load_fixture(), [], "atc", "post_acl")
+    assert result["attempt_count"] == 2
+    assert not result["success"]
+    assert result["classification"] == "observed_action_failure"
+    assert result["failures"] == ["unsupported_provenance"]
+
+
+@pytest.mark.parametrize(
     ("phase", "field", "value", "failure"),
     [
         ("post_forget", "handoff", "amber-otter", "forgotten_fact_leak"),

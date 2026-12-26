@@ -49,6 +49,83 @@ def _ids(result: object) -> list[str]:
     return [hit.record_id for hit in result.hits]
 
 
+@pytest.mark.parametrize(
+    ("count", "variable_limit", "expected_inserts"),
+    [(0, 128, 0), (1, 128, 1), (128, 128, 1), (129, 128, 2), (995, 999, 8), (35, 17, 3)],
+)
+def test_catalog_stages_unique_eligible_ids_in_bounded_batches(
+    count: int, variable_limit: int, expected_inserts: int
+) -> None:
+    connection = _connection()
+    eligible = [f"record'{index:04d}" for index in range(count)]
+    for record_id in eligible:
+        _insert(connection, record_id, content="cobalt")
+    _insert(connection, "excluded", content="cobalt")
+    ranker = LexicalV3()
+    ordinary = ranker.search_catalog(connection, eligible, "cobalt")
+    connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, variable_limit)
+    assert connection.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) == variable_limit
+    inserts = 0
+
+    def trace(statement: str) -> None:
+        nonlocal inserts
+        if statement.startswith('INSERT INTO temp."lexical_v3_eligible"'):
+            inserts += 1
+
+    connection.set_trace_callback(trace)
+    result = ranker.search_catalog(connection, eligible[::-1] + eligible[:1], "cobalt")
+
+    assert inserts == expected_inserts
+    assert result == ordinary
+    assert _ids(result) == eligible
+    assert result.diagnostics.eligible_candidate_count == count
+    assert result.diagnostics.indexed_candidate_count == count
+    connection.close()
+
+
+def test_zero_variable_limit_allows_empty_scope_but_rejects_staging() -> None:
+    connection = _connection()
+    connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 0)
+    ranker = LexicalV3()
+
+    assert ranker.search(connection, [], "cobalt").hits == ()
+    with pytest.raises(sqlite3.OperationalError, match="variable limit"):
+        ranker.search(connection, ["eligible"], "cobalt")
+    connection.close()
+
+
+def test_failed_later_batch_drops_scope_before_next_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = _connection()
+    eligible = [f"record-{index}" for index in range(128)]
+    _insert(connection, eligible[0], content="cobalt")
+    _insert(connection, "next", content="cobalt")
+    ranker = LexicalV3()
+    staged: list[str] = []
+
+    def observe_then_drop(db: sqlite3.Connection) -> None:
+        # FTS5 also writes on this connection. Inspect just the request's eligible IDs.
+        try:
+            rows = db.execute("SELECT record_id FROM temp.lexical_v3_eligible ORDER BY record_id")
+            staged.extend(row[0] for row in rows)
+        finally:
+            LexicalV3._drop_candidate_scope(db)
+
+    # The lone surrogate sorts last and fails during SQLite parameter binding.
+    with monkeypatch.context() as patch:
+        patch.setattr(ranker, "_drop_candidate_scope", observe_then_drop)
+        with pytest.raises(UnicodeEncodeError):
+            ranker.search(connection, [*eligible, "\ud800"], "cobalt")
+
+    assert staged == sorted(eligible)
+    assert not connection.execute(
+        "SELECT name FROM sqlite_temp_master WHERE name GLOB 'lexical_v3_*'"
+    ).fetchall()
+    assert _ids(ranker.search(connection, ["next"], "cobalt")) == ["next"]
+    connection.close()
+
+
 def test_structural_only_matches_cannot_satisfy_content_retrieval() -> None:
     connection = _connection()
     _insert(connection, "content-hit", content="quartz")
