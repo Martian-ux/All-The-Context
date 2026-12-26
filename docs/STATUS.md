@@ -1,5 +1,14 @@
 # Project status
 
+## Retrieval benchmark comparison
+
+The local comparison CLI requires consistent reports at both 1k and 10k
+for success. It rejects p50 above p95 in either report and accepts equality
+at the MRR and warm latency limits. Partial runs remain useful for diagnostics.
+New reports identify the current Retrieval V3 engine.
+Historical V2 measurements and the separate
+[V3 gates](architecture/RETRIEVAL.md#retrieval-v3-gates) retain their scope.
+
 ## 2026-11-21 — beta.8 source selection and release boundary
 
 The selected source version is `0.1.0-beta.8`; beta.6 remains the current public
@@ -4578,6 +4587,10 @@ state is already noncurrent and creates no user queue.
 - Weighted BM25 runs only over authorized and temporally eligible candidate
   IDs. Prefix fallback, candidate count, tokens, channel results, query length,
   and result count are hard bounded; FTS5 secure-delete is feature-detected.
+- Catalog and bounded lexical searches stage distinct eligible IDs in a
+  request-local table. Each insert binds up to 128 IDs or the connection's
+  lower SQLite variable limit. If a later batch fails, cleanup discards all
+  staged IDs before the next search on that connection.
 - Default V3 search now applies a deterministic local-usefulness rerank after
   those hard boundaries: salient query tokens and bounded intent aliases are
   combined with field coverage, recency, confidence, availability, sensitivity,

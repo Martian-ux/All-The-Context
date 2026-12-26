@@ -185,27 +185,40 @@ measures Recall@1/3/5, MRR, nDCG@5, empty rates, policy violations, temporal
 precision, compiled-context coverage/redundancy, cold/warm p50/p95, SQLite index
 size, initial indexing throughput, and production correction/reindex cost.
 
-Retrieval V2 comparison is executable through the comparison command. Every
-common profile must have zero policy violations, exact Recall@5 no worse than
-V1, overall MRR at least 10% better, and multi-term empty rate at least 50%
-lower. The 10k profile additionally requires warm p95 below
-`max(150 ms, 1.25 × V1)`.
+The harness now runs Retrieval V3 against the frozen corpus. The Python
+`compare()` helper evaluates the intersection for diagnostics. The `compare`
+CLI checks both schema-1 reports against the fixture, including profile sizes,
+measurements, query judgments and query metrics recomputed from returned IDs.
+Cold, warm and mutation p50 must each be at most the corresponding p95.
+These checks cannot authenticate execution or timing. A custom `--baseline`
+has the same requirements as the default V1 report.
+
+CLI success requires both 1k and 10k on each side. Partial coverage prints the
+common results and exits nonzero. Unmatched exploratory profiles are labeled
+and skipped. On every common profile the candidate must have zero policy
+violations, preserve exact Recall@5, reach at least 1.10 times baseline MRR
+and reduce multi-term empty rate to at most half the baseline rate. The 10k
+warm p95 must be at most `max(150 ms, 1.25 × baseline p95)`. The comparator
+uses decimal multiplication for the MRR and latency thresholds so equality
+passes without a tolerance. This comparison does not establish the separate
+V3 gates below.
 
 ## Phase 1 local measured evidence
 
-Two consecutive Windows runs on Python 3.14.3/SQLite 3.50.4 produced identical
-rankings and quality metrics at 1k and 10k. Against the checked-in Windows
-Python 3.12 V1 baseline, exact Recall@5 remained `1.0`; MRR increased from
-`0.666667` to `0.777778` (+16.67%); multi-term empty rate fell from `0.5` to
-`0.0`; and forbidden-result count remained zero. The two 10k warm p95 values
-were `73.13693 ms` and `75.00416 ms`, below the `150 ms` gate.
+Two consecutive Windows runs of Retrieval V2 on Python 3.14.3/SQLite 3.50.4
+produced identical rankings and quality metrics at 1k and 10k. Against the
+checked-in Windows Python 3.12 V1 baseline, exact Recall@5 remained `1.0`.
+MRR increased from `0.666667` to `0.777778` (+16.67%). Multi-term empty rate
+fell from `0.5` to `0.0` and forbidden-result count remained zero. The two
+10k warm p95 values were `73.13693 ms` and `75.00416 ms`, below the `150 ms`
+gate.
 
 Near-duplicate suppression reduced benchmark context redundancy from `0.25` to
 `0.0`. Context coverage changed from `1.0` to `0.75` because the frozen gold set
 counts both members of its declared near-duplicate pair while Phase 1 retains
-one. Temporal precision remains `0.5`. The bounded alias table currently closes
-one explicit vocabulary gap (`eviction` to `cache`); typo, general paraphrase,
-and broader vocabulary recovery remain out of scope. Timing is local evidence,
+one. Temporal precision remained `0.5`. The V2 alias table closed one explicit
+vocabulary gap (`eviction` to `cache`). Typo, general paraphrase, and broader
+vocabulary recovery were outside Phase 1. Timing is local evidence,
 not a cross-platform performance claim.
 
 ## Retrieval V3 gates

@@ -309,7 +309,8 @@ acceptance and grants no beta credit.
 ## Retrieval V1/V2 benchmark
 
 This directory freezes the Retrieval V1 evaluation corpus and measurements used
-to assess Retrieval V2. All records are deterministic, synthetic, sanitized,
+to assess Retrieval V2. The `run` command now measures the current Retrieval V3
+engine on that corpus. All records are deterministic, synthetic, sanitized,
 offline, and independent of models, embeddings, network services, and native
 extensions.
 
@@ -327,18 +328,29 @@ profile is opt-in and capped:
 python -m bench.retrieval_benchmark run --profiles 50000 --include-50k --output tmp/retrieval-50k.json
 ```
 
-Compare a candidate report to the checked-in V1 baseline in human-readable
-form. A nonzero exit means one or more enforced gates failed:
+Compare a candidate report to the checked-in V1 baseline, or supply another
+schema-1 report with `--baseline PATH`:
 
 ```text
 python -m bench.retrieval_benchmark compare tmp/retrieval-candidate.json
 ```
 
-The gates require zero unauthorized results, exact Recall@5 no worse than V1,
-overall MRR at least 10% better, multi-term empty-result rate at least 50%
-lower, and 10k warm p95 no greater than `max(150 ms, 1.25 × V1)`. Comparing V1
-to itself must fail the two improvement gates. Retrieval V2 Phase 1 passes the
-frozen gates; measured evidence and limitations are recorded in
+Exit 0 requires valid reports with **both 1k and 10k** and passing gates on
+every common profile. A partial comparison prints diagnostics for the overlap
+and exits 1, as does a failed gate. Exploratory profiles such as 50k are
+validated and marked skipped when only one report includes them. Unreadable
+or invalid reports exit 2. The CLI checks the fixture digest, measurements and
+frozen judgments, then rescores the reported IDs. Cold, warm and mutation
+timings must each satisfy `p50_ms <= p95_ms` in both reports. These checks
+establish consistency without proving a run occurred.
+
+The candidate must return zero forbidden results, preserve exact Recall@5,
+reach at least 1.10 times baseline MRR and at most half the baseline multi-term
+empty rate. The 10k warm p95 limit is inclusive at
+`max(150 ms, 1.25 × baseline p95)`. Equality passes for both MRR and latency.
+For example, a baseline p95 of 120.07 ms permits 150.0875 ms.
+Comparing V1 to itself fails the two improvement gates. The historical
+Retrieval V2 Phase 1 results and separate V3 gates are documented in
 `docs/architecture/RETRIEVAL.md`.
 
 ## Metric definitions
