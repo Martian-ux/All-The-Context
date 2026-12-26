@@ -235,9 +235,7 @@ def test_cli_requires_ordered_percentiles(
     assert f"invalid {side}: [10000] {field}.p50_ms" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize(
-    ("p95", "exit_code"), [(150.087499, 0), (150.087500, 0), (150.087501, 1)]
-)
+@pytest.mark.parametrize(("p95", "exit_code"), [(150.087499, 0), (150.087500, 0), (150.087501, 1)])
 def test_cli_custom_latency_limit_uses_reported_decimals(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], p95: float, exit_code: int
 ) -> None:
